@@ -52,6 +52,9 @@ jobs:
       - name: url.sh 快路径 / 慢路径
         run: bash tests/url.sh ./url.sh
 
+      - name: vmrt 入口（status / doctor / 分派）
+        run: bash tests/cli.sh ./bin/vmrt
+
   e2e:
     name: 端到端（真实 sshd / 无需 libvirt）
     runs-on: ubuntu-latest

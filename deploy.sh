@@ -5,6 +5,8 @@
 #  背景：v0.1/v0.2 的用法是"克隆一份、手改里面的地址和端口"，于是仓库里的
 #  通用值和机器上的私有值会各自漂移，改了一边另一边永远收不到。
 #  现在把私有值全部收进一个 gitignored 的 local.env，由本脚本渲染安装。
+#  /etc/default/dsh-tunnel 是【生成物】：每次整份重写，不再保留手改内容
+#  （旧文件备份为 .bak）。
 #
 #  用法：
 #    cp local.env.example local.env && vi local.env   # 只写本机差异
@@ -26,9 +28,6 @@ DESTDIR=""
 DRY_RUN=0
 RESTART=0
 CONF=/etc/default/dsh-tunnel
-
-BEGIN_MARK='# >>> vm-reverse-tunnel local.env（deploy.sh 托管，重跑会整体替换）>>>'
-END_MARK='# <<< vm-reverse-tunnel local.env <<<'
 
 die() { echo "错误：$*" >&2; exit 1; }
 say() { printf '[deploy] %s\n' "$*"; }
@@ -93,7 +92,9 @@ env "${install_env[@]}" bash "$SELF_DIR/install-vm.sh" >/dev/null || die "instal
 
 CONF_PATH="${DESTDIR%/}$CONF"
 
-# ── 2) 把 local.env 的值合并进配置文件的托管块 ─────────────────────────────
+# ── 2) 追加本机覆盖 ────────────────────────────────────────────────────────
+# 配置文件由 install-vm.sh 整份重写（每次都是新模板），这里只在末尾追加
+# local.env 的取值；运行时 source 该文件，后面的赋值覆盖前面的默认值。
 BLOCK="$(mktemp)"
 cleanup() {
   rm -f "$BLOCK"
@@ -112,19 +113,14 @@ if [ -f "$LOCAL_ENV" ]; then
   done
 fi
 
-mkdir -p "$(dirname "$CONF_PATH")"
-[ -f "$CONF_PATH" ] || : > "$CONF_PATH"
+[ -f "$CONF_PATH" ] || die "install-vm.sh 没有生成 $CONF_PATH"
 
 if [ -s "$BLOCK" ]; then
-  awk -v b="$BEGIN_MARK" -v e="$END_MARK" '
-    $0 == b { skip = 1; next }
-    $0 == e { skip = 0; next }
-    skip != 1 { print }
-  ' "$CONF_PATH" > "$CONF_PATH.new"
-  { cat "$CONF_PATH.new"; printf '%s\n' "$BEGIN_MARK"; cat "$BLOCK"; printf '%s\n' "$END_MARK"; } \
-    > "$CONF_PATH"
-  rm -f "$CONF_PATH.new"
-  say "已更新 $CONF_PATH 的托管块（$(wc -l < "$BLOCK") 项）"
+  {
+    printf '\n# ── 本机覆盖：来自 local.env（deploy.sh 生成，重跑会重写整份文件）──\n'
+    cat "$BLOCK"
+  } >> "$CONF_PATH"
+  say "已写入 $(wc -l < "$BLOCK") 项本机覆盖到 $CONF_PATH"
 else
   say "local.env 里没有可写入的键，$CONF_PATH 保持模板默认值"
 fi
@@ -132,8 +128,8 @@ fi
 # ── 3) 生效 ────────────────────────────────────────────────────────────────
 if [ "$DRY_RUN" -eq 1 ]; then
   say "dry-run 结果："
-  echo "  ---- $CONF_PATH （托管块部分）----"
-  sed -n "/^${BEGIN_MARK//\//\\/}\$/,/^${END_MARK//\//\\/}\$/p" "$CONF_PATH" | sed 's/^/  /'
+  echo "  ---- $CONF_PATH （完整生成结果）----"
+  sed 's/^/  /' "$CONF_PATH"
   echo "  ---- units ----"
   ls -1 "$DESTDIR/etc/systemd/system" | sed 's/^/  /'
   echo "  ---- 脚本 ----"

@@ -99,43 +99,47 @@ cp local.env.example local.env && vi local.env
 bash setup-key.sh
 
 # 3) 部署：安装 unit + 脚本 + 生成配置（先 --dry-run 看效果，不碰系统）
-bash deploy.sh --dry-run
-sudo bash deploy.sh
+bash bin/vmrt install --dry-run
+sudo bash bin/vmrt install
 
 # 4) 一键平滑切换成 systemd 托管（带预检，推荐前台跑，进度直接可见）
-sudo bash switch-now.sh -f
+sudo bash bin/vmrt switch -f
 
-# 5) 体检 / 拿登录 URL（装好后有快捷命令）
-vmrt-verify
-vmrt-url
+# 5) 日常：一屏状态 / 体检 / 拿登录 URL
+vmrt status
+vmrt verify
+vmrt url
 ```
 
-> `deploy.sh` 只安装不启动；`switch-now.sh` 会把正在手动跑的实例换成 systemd 托管，
+> `vmrt install` 只安装不启动；`vmrt switch` 会把正在手动跑的实例换成 systemd 托管，
 > **过程中当前 Web 会话会断开**（会话数据已持久化，重连后仍在）。
+>
+> 所有旧命令（`deploy.sh` / `switch-now.sh` / `vmrt-url` / `dsh-tunnel.sh` …）都保留为
+> shim，等价于对应的 `vmrt` 子命令。
 >
 > 不想用 `local.env` 也行：直接 `sudo bash install-vm.sh` 仍然有效（自动探测用户/家目录/可执行文件）。
 
 ## 目录结构
 
 ```
-tunnel.sh               # 核心守护脚本（装到 /usr/local/bin/dsh-tunnel.sh）
-url.sh                  # 打印当前有效的登录 URL（自动识别落地端口 + 校验 token）
-verify.sh               # 端到端体检
-setup-key.sh            # 生成并安装 虚拟机 → 宿主机 免密
-uninstall.sh            # root：把装进去的东西删干净（含宿主机侧的 GatewayPorts/ufw）
-deploy.sh               # root：仓库 → 本机（读 local.env，写配置托管块）
+bin/vmrt                # 唯一入口：run/status/doctor/config/url/verify/install/switch/uninstall
+lib/common.sh           # 日志、时间、状态缓存读取、mux 复用
+lib/config.sh           # 配置唯一来源（/etc/default/dsh-tunnel + 默认值）
+tunnel.sh               # 守护进程本体（vmrt run 调它）
+url.sh / verify.sh      # 登录 URL / 端到端体检（vmrt url / verify 调它们）
+switch-now.sh           # 从手动运行迁移到 systemd（vmrt switch）
+deploy.sh / install-vm.sh  # 安装（vmrt install；install-vm 也用于 DESTDIR 预演）
+uninstall.sh / setup-key.sh
 local.env.example       # 本机私有配置的模板（复制成 local.env，gitignored）
-tests/e2e.sh            # 不需要 libvirt：单机端到端验证隧道状态机
-tests/units.sh          # 不需要 root：DESTDIR 预演安装并校验 unit 渲染
-tests/deploy.sh         # 不需要 root：验证 local.env → 配置托管块（幂等/保留块外内容）
-CHANGELOG.md            # 版本变更记录
-install-vm.sh           # root：渲染 unit 模板并安装 + enable（deploy.sh 也调它）
-switch-now.sh           # root：一键从手动运行平滑切换到 systemd 托管
-install-host.sh         # root（可选）：宿主机开 GatewayPorts + ufw，用于局域网访问
-dsh-tunnel.default      # /etc/default/dsh-tunnel 的模板（配置项都在这里）
-units/dsh-web.service.in      # 服务本身（模板，@...@ 由 install-vm.sh 替换）
-units/dsh-tunnel.service.in   # 隧道守护（模板）
+dsh-tunnel.default      # /etc/default/dsh-tunnel 的模板（配置是生成物）
+units/*.in              # systemd unit 模板（ExecStart=/usr/local/bin/vmrt run）
+tests/{lib,connect,url,cli,units,deploy,e2e}.sh
+docs/                   # 设计文档（架构 / 端口策略 / 耗时预算 / 重构计划）
+CHANGELOG.md
 ```
+
+装到系统里之后：入口是 `/usr/local/bin/vmrt`，实现在 `/usr/local/lib/vmrt/`，
+旧命令名（`dsh-tunnel.sh`、`vmrt-url`、`vmrt-verify`、`vmrt-status` …）都是 3 行 shim。
 
 ## 配置
 
@@ -275,10 +279,15 @@ sudo bash uninstall.sh --purge-host
 不需要 libvirt，也不需要两台机器：
 
 ```bash
-bash tests/units.sh             # 渲染 systemd unit 并校验（不需要 root）
-bash tests/deploy.sh            # local.env → 配置托管块：幂等、保留块外内容、自撞检测
-bash tests/e2e.sh ./tunnel.sh   # 单机 e2e：假后端 + 本机 sshd，跑 8 个场景
+bash tests/units.sh                # 渲染 unit / 配置并校验（不需要 root）
+bash tests/deploy.sh               # 配置是生成物：幂等、整份重写、.bak 备份、自撞检测
+bash tests/connect.sh ./tunnel.sh  # 建连判定（假 ssh 模拟 mux，不需要 sshd）
+bash tests/url.sh ./url.sh         # url.sh 的快路径/慢路径（不需要 dsh）
+bash tests/cli.sh ./bin/vmrt       # vmrt 的 status/doctor/config/分派
+bash tests/e2e.sh ./tunnel.sh      # 单机 e2e（需要本机 sshd 允许免密 + -R）
 ```
+
+前五个都不需要 sshd，任何机器都能跑；e2e 才依赖本机 sshd。
 
 `tests/e2e.sh` 让同一台机器同时扮演虚拟机与宿主机（`ssh -R` 打到 `127.0.0.1:22`，
 走的是真实 sshd 转发），会自己生成一次性测试密钥、结束时清理。默认端口

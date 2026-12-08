@@ -19,6 +19,10 @@
 # ============================================================================
 set -uo pipefail
 
+TESTS_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=tests/lib.sh
+. "$TESTS_DIR/lib.sh"
+
 TUNNEL_SH="${1:-${TUNNEL_SH:-./tunnel.sh}}"
 SSH_USER_T="${SSH_USER_T:-$(id -un)}"
 SSH_HOST_T="${SSH_HOST_T:-127.0.0.1}"
@@ -140,10 +144,9 @@ stop_tunnel() {
   wait "$TUN_PID" 2>/dev/null
   TUN_PID=""
 }
-wait_log() {  # wait_log <正则> <秒>
-  local pat="$1" n=$(( ${2:-20} * 5 ))
-  for _ in $(seq 1 "$n"); do grep -qE "$pat" "$W/tun.log" && return 0; sleep 0.2; done
-  return 1
+wait_log() {  # wait_log <正则> <秒> —— 条件满足立刻返回（50ms 轮询）
+  local pat="$1" secs="${2:-20}"
+  wait_until $(( secs * 1000 )) grep -qE "$pat" "$W/tun.log"
 }
 serving() {  # serving <端口> → 打印 http code（连不上时输出 000）
   local c
@@ -151,18 +154,18 @@ serving() {  # serving <端口> → 打印 http code（连不上时输出 000）
   printf '%s' "${c:-000}"
 }
 body() { curl -s --max-time 3 "http://127.0.0.1:$1/marker.txt" 2>/dev/null || true; }
-listening() { ss -tlnH | grep -qE ":$1\b"; }
+listening() { port_listening "$1"; }
 show_log() { sed -n '1,20p' "$W/tun.log" | sed 's/^/      │ /'; }
 
 # ── S1：dsh 未就绪时等待，就绪后建隧道到首选端口 ────────────────────────────
 sec "S1. backend 未就绪 → 等待 → 就绪后落到首选端口"
 start_tunnel
 if wait_log "等待" 6; then ok "backend 没起来时打印等待日志"; else bad "没有等待日志"; show_log; fi
-sleep 1
+sleep 0.3
 if listening "$PREFERRED"; then bad "backend 未就绪就抢先监听 $PREFERRED"; else ok "backend 未就绪时不抢先占端口"; fi
 
 start_backend || bad "假 backend 起不来"
-if wait_log "隧道已建立" 20; then ok "backend 就绪后建立隧道"; else bad "20s 内没建起隧道"; show_log; fi
+if wait_log "隧道已建立" 12; then ok "backend 就绪后建立隧道"; else bad "12s 内没建起隧道"; show_log; fi
 if grep -q "宿主机 127.0.0.1:${PREFERRED}" "$W/tun.log"; then ok "落在首选端口 $PREFERRED"; else bad "没有落在首选端口"; grep 隧道已建立 "$W/tun.log"; fi
 if [ "$(serving "$PREFERRED")" = "200" ]; then ok "宿主机 :$PREFERRED 端到端 HTTP 200"; else bad "宿主机 :$PREFERRED 不通（HTTP $(serving "$PREFERRED")）"; fi
 if [ "$(body "$PREFERRED")" = "$MARKER" ]; then ok "内容正确（$MARKER）"; else bad "内容不对：$(body "$PREFERRED" | head -c 60)"; fi
@@ -170,7 +173,7 @@ if [ "$(body "$PREFERRED")" = "$MARKER" ]; then ok "内容正确（$MARKER）"; 
 # ── S2：首选端口被别的进程占着 → 回退到第二候选 ─────────────────────────────
 sec "S2. 首选端口被占 → 自动回退到 $FALLBACK"
 stop_tunnel
-listening "$PREFERRED" && sleep 1
+wait_port_free "$PREFERRED" 3000 || true
 squat "$PREFERRED" || bad "占位进程起不来"
 t0=$SECONDS
 start_tunnel
@@ -193,15 +196,16 @@ sec "S3. 首选端口空出 → 自动升级回 $PREFERRED"
 stop_tunnel
 listening "$PREFERRED" || squat "$PREFERRED" || bad "占位进程起不来"
 start_tunnel 5   # 每 5s 检查一次
-if wait_log "隧道已建立.*${FALLBACK}" 20; then
+if wait_log "隧道已建立.*${FALLBACK}" 12; then
   ok "先落在回退端口 $FALLBACK"
 else
   bad "没能先落到回退端口"; show_log
 fi
 inf "释放首选端口 $PREFERRED（模拟 VS Code 关掉）"
 unsquat
-if wait_log "已空出|升级" 25; then ok "检测到首选端口空出并主动升级"; else bad "25s 内没升级"; show_log; fi
-sleep 3
+if wait_log "已空出|升级" 12; then ok "检测到首选端口空出并主动升级"; else bad "12s 内没升级"; show_log; fi
+wait_until 3000 listening "$PREFERRED" || true
+wait_port_free "$FALLBACK" 2000 || true
 if listening "$PREFERRED" && ! listening "$FALLBACK"; then
   ok "已回到首选端口 $PREFERRED，回退端口已释放"
 else
@@ -249,7 +253,8 @@ fi
 # ── S5：SIGTERM 收尸 ────────────────────────────────────────────────────────
 sec "S5. SIGTERM → 无残留 ssh 子进程"
 stop_tunnel
-sleep 2
+wait_port_free "$PREFERRED" 3000 || true
+wait_port_free "$FALLBACK" 3000 || true
 orphans=$(pgrep -af "ssh .*-R .*127.0.0.1:${PREFERRED}|ssh .*-R .*127.0.0.1:${FALLBACK}" 2>/dev/null | grep -v "grep\|pgrep" | wc -l)
 [ "$orphans" -eq 0 ] && ok "无残留 ssh 进程" || { bad "残留 $orphans 个 ssh 进程"; pgrep -af "ssh .*-R" | head; }
 listening "$PREFERRED" && bad "停止后 $PREFERRED still listening" || ok "停止后端口已释放"
@@ -258,7 +263,7 @@ grep -q "收到停止信号" "$W/tun.log" && ok "打印了收尸日志" || inf "
 # ── S6：宿主机探测失败时会不会误判为"端口空闲"而拆掉健康隧道 ────────────────
 sec "S6. host 侧端口探测失败（模拟宿主机没装 ss / 网络抖动）"
 stop_backend; stop_tunnel; unsquat 2>/dev/null
-mkdir -p "$W/bin"
+wait_port_free "$PREFERRED" 3000 || true
 cat > "$W/bin/ssh" <<'SH'
 #!/usr/bin/env bash
 # 只让 tunnel.sh 的“探测型” ssh（带 ClearAllForwardings=yes）失败，建隧道的那条放行
@@ -273,12 +278,12 @@ env -i PATH="$W/bin:$PATH" HOME="$HOME" DSH_TUNNEL_CONF=/dev/null \
     SSH_HOST="$SSH_HOST_T" SSH_PORT="$SSH_PORT_T" SSH_USER="$SSH_USER_T" SSH_KEY="$SSH_KEY_T" \
     LOCAL_ADDR=127.0.0.1 LOCAL_PORT="$LOCAL_PORT_T" HOST_ADDR=127.0.0.1 \
     HOST_PORT_CANDIDATES="$PREFERRED $FALLBACK" \
-    RETRY_SEC=2 DSH_POLL_SEC=1 UPGRADE_CHECK_SEC=4 LOCK_FILE="$W/lock" \
+    RETRY_SEC=2 DSH_POLL_SEC=1 UPGRADE_CHECK_SEC=2 LOCK_FILE="$W/lock" \
     setsid bash "$TUNNEL_SH" >>"$W/tun.log" 2>&1 &
 TUN_PID=$!
 wait_log "隧道已建立.*${FALLBACK}" 20 || { bad "没能先落到回退端口，S6 无法判定"; show_log; }
 before=$(grep -c "隧道已建立" "$W/tun.log")
-sleep 12   # 3 个升级检查周期
+sleep 7    # 3 个升级检查周期（2s 一次）
 after=$(grep -c "隧道已建立" "$W/tun.log")
 if [ "$after" -gt "$before" ]; then
   bug "探测失败被当成「端口空闲」：健康隧道在 12s 内被拆了 $((after-before)) 次（$before → $after）"
@@ -290,7 +295,7 @@ stop_tunnel
 
 # ── S8：HEALTH_URL ──────────────────────────────────────────────────────────
 sec "S8. HEALTH_URL：端口开着但健康检查不通过时不该建隧道"
-stop_tunnel; unsquat 2>/dev/null; sleep 1
+stop_tunnel; unsquat 2>/dev/null; wait_port_free "$PREFERRED" 3000 || true
 [ -n "$BACKEND_PID" ] || start_backend
 run_with_health() {  # run_with_health <健康检查 URL>
   : >"$W/tun.log"
@@ -304,7 +309,8 @@ run_with_health() {  # run_with_health <健康检查 URL>
   TUN_PID=$!
 }
 run_with_health "http://127.0.0.1:${LOCAL_PORT_T}/does-not-exist.txt"
-sleep 6
+wait_until 3000 grep -qE "等待" "$W/tun.log" || true
+sleep 0.5
 if listening "$PREFERRED" || listening "$FALLBACK"; then
   bug "健康检查返回 404，隧道却已经建立（HEALTH_URL 没生效）"
 else
@@ -322,7 +328,7 @@ stop_tunnel
 
 # ── S7：单实例锁 ────────────────────────────────────────────────────────────
 sec "S7. 重复启动不应抢端口（单实例锁）"
-unsquat; sleep 1
+unsquat; wait_port_free "$PREFERRED" 3000 || true
 [ -n "$BACKEND_PID" ] || start_backend
 start_tunnel 999
 if wait_log "隧道已建立" 20; then ok "第一个实例正常建立"; else bad "第一个实例没建起来"; show_log; fi

@@ -1,9 +1,13 @@
 #!/usr/bin/env bash
 # ============================================================================
-#  tests/deploy.sh —— 验证 deploy.sh 的"仓库是唯一源 + local.env 只放私有值"
+#  tests/deploy.sh —— 验证「仓库是唯一源，配置是生成物」
 #
-#  不需要 root：deploy.sh --dry-run 会把结果渲染到临时目录，这里对渲染结果
-#  做断言（托管块、幂等、块外内容保留、自撞检测）。
+#  不需要 root：deploy.sh --dry-run --destdir 会把结果渲染到临时目录，这里断言：
+#    1) 首次部署：unit / 脚本 / 配置都生成，配置带"生成物"头部
+#    2) local.env 的值确实写进去了，非白名单键被忽略
+#    3) 幂等：重复部署产出一模一样
+#    4) 整份重写：手改内容会被覆盖（旧文件备份为 .bak），这是"单一来源"的代价
+#    5) 自撞检测、远程同端口放行
 #
 #  用法： bash tests/deploy.sh
 # ============================================================================
@@ -18,11 +22,10 @@ ok()  { printf '  \033[32m✓\033[0m %s\n' "$*"; pass=$((pass+1)); }
 bad() { printf '  \033[31m✗\033[0m %s\n' "$*"; fail=$((fail+1)); }
 sec() { printf '\n\033[1m%s\033[0m\n' "$*"; }
 
-BEGIN='# >>> vm-reverse-tunnel local.env（deploy.sh 托管，重跑会整体替换）>>>'
-END='# <<< vm-reverse-tunnel local.env <<<'
 STAGE="$TMP/stage"
 ENVF="$TMP/local.env"
 CONF="$STAGE/etc/default/dsh-tunnel"
+OUT="$TMP/out.log"
 
 cat > "$ENVF" <<'EOF'
 SSH_HOST=198.51.100.7
@@ -36,34 +39,40 @@ SVC_BIN=/bin/true
 NOT_ALLOWED_KEY=should-be-ignored
 EOF
 
-deploy() { bash "$REPO/deploy.sh" --dry-run --destdir "$STAGE" --env "$ENVF" >"$TMP/out.log" 2>&1; }
+deploy() { bash "$REPO/deploy.sh" --dry-run --destdir "$STAGE" --env "$ENVF" >"$OUT" 2>&1; }
 
-sec "1. 首次部署渲染"
-if deploy; then ok "deploy.sh --dry-run 成功"; else bad "deploy.sh 失败"; sed 's/^/      │ /' "$TMP/out.log"; fi
+sec "1. 首次部署：文件齐全、配置带生成物头部"
+if deploy; then ok "deploy.sh --dry-run 成功"; else bad "deploy.sh 失败"; sed 's/^/      │ /' "$OUT"; fi
 for f in etc/systemd/system/dsh-web.service etc/systemd/system/dsh-tunnel.service \
          etc/default/dsh-tunnel usr/local/bin/dsh-tunnel.sh usr/local/bin/vmrt-url \
          usr/local/bin/vmrt-verify usr/local/bin/vmrt-uninstall; do
   [ -e "$STAGE/$f" ] && ok "生成 $f" || bad "缺少 $f"
 done
+grep -q '本文件由 install-vm.sh / deploy.sh 生成' "$CONF" \
+  && ok "配置头部声明了「生成物，勿手改」" || bad "缺少生成物头部"
+grep -q '@SVC_USER@' "$CONF" && bad "配置里残留占位符" || ok "配置里没有残留占位符"
 
-sec "2. local.env 的值进了托管块"
+sec "2. local.env 的值写进了配置，非白名单键被忽略"
 for kv in "SSH_HOST=198.51.100.7" "SSH_PORT=2604" "SSH_USER=dsh-ssh" \
           "HOST_PORT_CANDIDATES=\"3080 3000\"" "SERVICE_LABEL=\"dsh web\""; do
-  grep -qF "$kv" "$CONF" && ok "托管块含 $kv" || bad "托管块缺 $kv"
+  [ "$(grep -cF "$kv" "$CONF")" -ge 1 ] && ok "配置含 $kv" || bad "配置缺 $kv"
 done
-[ "$(grep -cF "$BEGIN" "$CONF")" = "1" ] && ok "开始标记只有一处" || bad "开始标记重复"
-[ "$(grep -cF "$END" "$CONF")" = "1" ] && ok "结束标记只有一处" || bad "结束标记重复"
-grep -q "NOT_ALLOWED_KEY" "$CONF" && bad "非白名单键被写进了配置" || ok "非白名单键被忽略"
+[ "$(grep -cF 'SSH_HOST=198.51.100.7' "$CONF")" = "1" ] && ok "覆盖项没有重复" || bad "覆盖项重复了"
+grep -q 'NOT_ALLOWED_KEY' "$CONF" && bad "非白名单键被写进了配置" || ok "非白名单键被忽略"
+grep -q '^HOST_ADDR=127.0.0.1$' "$CONF" && ok "模板默认值仍在（局部覆盖而非整份替换）" || bad "模板默认值丢了"
 
-sec "3. 幂等：重复部署不重复追加"
+sec "3. 幂等：跑两次产出完全一致"
+before=$(md5sum "$CONF" | cut -d' ' -f1)
 deploy
-[ "$(grep -cF "$BEGIN" "$CONF")" = "1" ] && ok "重跑后开始标记仍只有一处" || bad "重跑导致托管块重复"
+after=$(md5sum "$CONF" | cut -d' ' -f1)
+[ "$before" = "$after" ] && ok "两次部署 md5 相同" || bad "两次部署结果不同"
 
-sec "4. 托管块之外的内容必须保留"
+sec "4. 整份重写：手改内容被覆盖，旧文件有 .bak 备份"
 printf 'MY_CUSTOM_LINE=1\n' >> "$CONF"
 deploy
-grep -q '^MY_CUSTOM_LINE=1$' "$CONF" && ok "块外自定义行仍在" || bad "块外自定义行被删掉了"
-[ "$(grep -cF "$BEGIN" "$CONF")" = "1" ] && ok "托管块仍唯一" || bad "托管块重复"
+grep -q '^MY_CUSTOM_LINE=1$' "$CONF" && bad "手改内容没有被清掉（会重新长出漂移）" || ok "手改内容已被整份重写覆盖"
+[ -f "$CONF.bak" ] && ok "旧配置备份为 dsh-tunnel.bak" || bad "没有生成 .bak 备份"
+grep -q '本文件由 install-vm.sh / deploy.sh 生成' "$CONF" && ok "重写后头部仍在" || bad "重写后头部丢了"
 
 sec "5. 同一台机器上端口自撞要被拦住"
 cat > "$ENVF" <<'EOF'
@@ -73,10 +82,10 @@ HOST_PORT_CANDIDATES="13080 18080"
 SVC_BIN=/bin/true
 EOF
 if deploy; then bad "自撞配置居然通过了"; else
-  if grep -q 'SSH_HOST 是本机时' "$TMP/out.log"; then
+  if grep -q 'SSH_HOST 是本机时' "$OUT"; then
     ok "正确拒绝（提示落点与 LOCAL_PORT 相同）"
   else
-    bad "退出非零，但原因不对"; sed 's/^/      │ /' "$TMP/out.log"
+    bad "退出非零，但原因不对"; sed 's/^/      │ /' "$OUT"
   fi
 fi
 

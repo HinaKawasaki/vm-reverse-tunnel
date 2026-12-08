@@ -1,0 +1,206 @@
+#!/usr/bin/env bash
+# ============================================================================
+#  vmrt —— vm-reverse-tunnel 的唯一入口
+#
+#  用法：
+#    vmrt run                       守护进程本体（systemd 的 ExecStart）
+#    vmrt status                    一屏看清：配置 / 服务 / 隧道 / 端口 / 本地服务
+#    vmrt doctor                    部署前体检（依赖、密钥、连通性、端口归属）
+#    vmrt config                    打印生效配置
+#    vmrt url [--all|--write|端口]  打印登录 URL
+#    vmrt verify                    端到端体检
+#    vmrt install [--dry-run|--restart]   安装/更新（需 root）
+#    vmrt switch [-f|-y]            从手动启动迁移到 systemd 托管（需 root）
+#    vmrt uninstall [--purge-host]  卸载（需 root）
+#
+#  旧命令（vmrt-url / vmrt-verify / dsh-tunnel.sh …）保留为 shim，等价于上面的子命令。
+# ============================================================================
+set -uo pipefail
+
+SELF="$(readlink -f "${BASH_SOURCE[0]}")"
+SELF_DIR="$(dirname "$SELF")"
+
+# 仓库布局：bin/vmrt + ../lib + ../*.sh
+# 安装布局：/usr/local/bin/vmrt + /usr/local/lib/vmrt/*
+if [ -d "$SELF_DIR/../lib" ] && [ -f "$SELF_DIR/../tunnel.sh" ]; then
+  ROOT="$(cd "$SELF_DIR/.." && pwd)"          # 仓库内直接运行
+elif [ -d "$SELF_DIR/../lib/vmrt" ]; then
+  ROOT="$(cd "$SELF_DIR/../lib/vmrt" && pwd)" # DESTDIR 预演目录
+else
+  ROOT="/usr/local/lib/vmrt"                  # 正常安装
+fi
+LIB_DIR="$ROOT/lib"
+
+[ -r "$LIB_DIR/common.sh" ] || { echo "错误：找不到 $LIB_DIR/common.sh" >&2; exit 1; }
+# shellcheck source=lib/common.sh
+. "$LIB_DIR/common.sh"
+# shellcheck source=lib/config.sh
+. "$LIB_DIR/config.sh"
+
+usage() {
+  sed -n '3,24p' "$SELF" | sed 's/^# \{0,1\}//'
+}
+
+# ── status ──────────────────────────────────────────────────────────────────
+probe_host_ports() {
+  local mux=()
+  [ -n "${STATE_SOCK:-}" ] && [ -S "$STATE_SOCK" ] && mux=(-S "$STATE_SOCK")
+  # shellcheck disable=SC2086  # 端口列表有意按空格拆分
+  ssh -T -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new \
+      -o ConnectTimeout=6 -i "$SSH_KEY" -p "$SSH_PORT" "${mux[@]}" \
+      "$SSH_USER@$SSH_HOST" bash -s -- $HOST_PORT_CANDIDATES <<'RS' 2>/dev/null
+uid=$(id -u)
+if ! command -v ss >/dev/null 2>&1; then
+  for p in $*; do echo "$p NOSS"; done
+  exit 0
+fi
+for p in $*; do
+  line=$(ss -tlnHe "sport = :$p" 2>/dev/null | head -1)
+  if [ -z "$line" ]; then echo "$p ABSENT"; continue; fi
+  case "$line" in
+    *"uid:$uid"*) echo "$p OURS" ;;
+    *)            echo "$p OTHER" ;;
+  esac
+done
+RS
+}
+
+cmd_status() {
+  local u s e p st code
+  printf '== 配置 ==\n'
+  printf '  %-12s %s（127.0.0.1:%s）\n' '被守护服务' "$SERVICE_LABEL" "$LOCAL_PORT"
+  printf '  %-12s %s@%s:%s\n' '宿主机' "$SSH_USER" "$SSH_HOST" "$SSH_PORT"
+  printf '  %-12s %s（首选 %s）\n' '落地候选' "$HOST_PORT_CANDIDATES" "$(preferred_port)"
+  printf '  %-12s %s\n' '配置文件' "$CONF"
+  printf '  %-12s %s\n\n' '状态缓存' "$STATE_FILE"
+
+  printf '== 服务 ==\n'
+  for u in dsh-web.service dsh-tunnel.service; do
+    s=$(systemctl is-active "$u" 2>/dev/null || true)
+    e=$(systemctl is-enabled "$u" 2>/dev/null || true)
+    printf '  %-20s %s（%s）\n' "$u" "${s:-unknown}" "${e:-unknown}"
+  done
+
+  printf '\n== 隧道 ==\n'
+  if read_state; then
+    printf '  运行中      pid %s，落在宿主机 %s:%s（%s 秒前更新）\n' \
+      "$STATE_PID" "$HOST_ADDR" "$STATE_PORT" "$(( $(date +%s) - ${STATE_TIME:-0} ))"
+    printf '  mux 套接字  %s\n' "${STATE_SOCK:-（无）}"
+  else
+    printf '  未运行或状态过期（%s 不可用）\n' "$STATE_FILE"
+  fi
+
+  printf '\n== 宿主机端口 ==\n'
+  local probe
+  probe=$(probe_host_ports)
+  if [ -z "$probe" ]; then
+    printf '  探测失败（检查网络/密钥/sshd）\n'
+  else
+    while read -r p st; do
+      case "$st" in
+        OURS)   printf '  %-6s 我们的隧道\n' "$p" ;;
+        OTHER)  printf '  %-6s 被别的进程占用\n' "$p" ;;
+        ABSENT) printf '  %-6s 空闲\n' "$p" ;;
+        NOSS)   printf '  %-6s 无法判断（宿主机缺 ss）\n' "$p" ;;
+        *)      printf '  %-6s %s\n' "$p" "$st" ;;
+      esac
+    done <<<"$probe"
+  fi
+
+  printf '\n== 本地服务 ==\n'
+  code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 3 \
+         "http://127.0.0.1:${LOCAL_PORT}/" 2>/dev/null || echo 000)
+  printf '  http://127.0.0.1:%s/  HTTP %s\n' "$LOCAL_PORT" "${code:-000}"
+}
+
+# ── doctor ──────────────────────────────────────────────────────────────────
+cmd_doctor() {
+  local fails=0 c code
+  chk() {  # chk <说明> <状态 0/1> [补充]
+    if [ "$2" -eq 0 ]; then printf '  \033[32m✓\033[0m %s\n' "$1"
+    else printf '  \033[31m✗\033[0m %s%s\n' "$1" "${3:+  （$3）}"; fails=$((fails+1)); fi
+  }
+
+  printf '== 依赖 ==\n'
+  for c in bash ssh curl flock; do
+    command -v "$c" >/dev/null 2>&1; chk "命令 $c" $?
+  done
+
+  printf '\n== 配置 ==\n'
+  if [ -r "$CONF" ]; then chk "配置文件可读：$CONF" 0; else chk "配置文件可读：$CONF" 1; fi
+  if [ -n "${SSH_HOST:-}" ]; then chk "SSH_HOST 非空（$SSH_HOST）" 0; else chk "SSH_HOST 非空" 1; fi
+  if [ -n "${HOST_PORT_CANDIDATES:-}" ]; then chk "落地候选非空（$HOST_PORT_CANDIDATES）" 0; else chk "落地候选非空" 1; fi
+  if [ -r "${SSH_KEY:-/nonexistent}" ]; then chk "私钥可读：$SSH_KEY" 0; else chk "私钥可读：$SSH_KEY" 1; fi
+
+  printf '\n== 本地服务 ==\n'
+  code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 3 \
+         "http://127.0.0.1:${LOCAL_PORT}/" 2>/dev/null || echo 000)
+  if [ "${code:-000}" != "000" ]; then
+    chk "127.0.0.1:${LOCAL_PORT} 可访问（HTTP ${code:-000}）" 0
+  else
+    chk "127.0.0.1:${LOCAL_PORT} 可访问" 1 "无响应"
+  fi
+
+  printf '\n== 宿主机 ==\n'
+  local t0 ms rc
+  local -a mux=()
+  while IFS= read -r a; do [ -n "$a" ] && mux+=("$a"); done < <(mux_opts)
+  t0=$(now_ms)
+  ssh -T -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new \
+      -o ConnectTimeout=6 -i "$SSH_KEY" -p "$SSH_PORT" "${mux[@]}" "$SSH_USER@$SSH_HOST" true 2>/dev/null
+  rc=$?
+  ms=$(( $(now_ms) - t0 ))
+  if [ "$rc" -eq 0 ]; then
+    chk "SSH 可登录（${SSH_USER}@${SSH_HOST}:${SSH_PORT}，${ms}ms）" 0
+  else
+    chk "SSH 可登录（${SSH_USER}@${SSH_HOST}:${SSH_PORT}）" 1 "rc=$rc"
+  fi
+
+  local tools
+  tools=$(ssh -T -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new \
+              -o ConnectTimeout=6 -i "$SSH_KEY" -p "$SSH_PORT" "${mux[@]}" "$SSH_USER@$SSH_HOST" \
+              'for c in ss curl; do command -v $c >/dev/null 2>&1 && echo "$c yes" || echo "$c no"; done' 2>/dev/null)
+  if [ -n "$tools" ]; then chk "宿主机依赖探测" 0; else chk "宿主机依赖探测" 1; fi
+  printf '%s\n' "$tools" | while read -r c ok; do
+    [ -n "$c" ] || continue
+    [ "$ok" = "yes" ] && printf '    · 宿主机有 %s\n' "$c" || printf '    · 宿主机缺 %s\n' "$c"
+  done
+
+  printf '\n== 状态缓存 ==\n'
+  if read_state; then
+    printf '  \033[32m✓\033[0m 运行中：pid %s，端口 %s\n' "$STATE_PID" "$STATE_PORT"
+  else
+    printf '  \033[33m•\033[0m 暂无可用状态（隧道可能没在跑）\n'
+  fi
+
+  printf '\n结果：%s\n' "$([ "$fails" -eq 0 ] && echo '通过' || echo "${fails} 项失败")"
+  [ "$fails" -eq 0 ]
+}
+
+# ── config ──────────────────────────────────────────────────────────────────
+cmd_config() {
+  local k
+  for k in CONF SSH_HOST SSH_PORT SSH_USER SSH_KEY LOCAL_ADDR LOCAL_PORT HOST_ADDR \
+           HOST_PORT_CANDIDATES RETRY_SEC UPGRADE_CHECK_SEC HEALTH_CHECK_SEC \
+           MASTER_WAIT_SEC MUX_TIMEOUT_SEC DSH_POLL_SEC SERVICE_LABEL HEALTH_URL \
+           STATE_DIR STATE_FILE; do
+    printf '%-22s=%s\n' "$k" "${!k:-}"
+  done
+}
+
+# ── dispatch ────────────────────────────────────────────────────────────────
+cmd="$1"; [ $# -gt 0 ] && shift
+case "$cmd" in
+  run)        exec bash "$ROOT/tunnel.sh" "$@" ;;
+  url)        exec bash "$ROOT/url.sh" "$@" ;;
+  verify)     exec bash "$ROOT/verify.sh" "$@" ;;
+  install)    exec bash "$ROOT/deploy.sh" "$@" ;;
+  switch)     exec bash "$ROOT/switch-now.sh" "$@" ;;
+  setup-key)  exec bash "$ROOT/setup-key.sh" "$@" ;;
+  uninstall)  exec bash "$ROOT/uninstall.sh" "$@" ;;
+  status)     cmd_status ;;
+  doctor)     cmd_doctor ;;
+  config)     cmd_config ;;
+  -h|--help|help|'') usage ;;
+  *) printf '未知子命令：%s\n\n' "$cmd" >&2; usage >&2; exit 2 ;;
+esac

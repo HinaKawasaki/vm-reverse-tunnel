@@ -59,7 +59,8 @@ if [ "$ASSUME_YES" -eq 0 ] && [ "$DRY_RUN" -eq 0 ]; then
   cat <<'EOF'
 将停止并删除：
   dsh-web.service / dsh-tunnel.service（含 enable 链接）
-  /usr/local/bin/dsh-tunnel.sh
+  /usr/local/bin/vmrt（入口）与 /usr/local/lib/vmrt/（实现）
+  /usr/local/bin/dsh-tunnel.sh（兼容 shim）
   /etc/default/dsh-tunnel
   /var/log/dsh-switch.log
 如果你正在通过隧道访问这个 Web GUI，执行后就会断开（数据已持久化，恢复需重新安装）。
@@ -79,10 +80,11 @@ for u in dsh-tunnel.service dsh-web.service; do
 done
 
 say "删除脚本与配置"
-run rm -f "$BIN"
+run rm -f "$BIN" /usr/local/bin/vmrt /usr/local/bin/vmrt-status /usr/local/bin/vmrt-doctor
 for f in url verify setup-key uninstall; do
   run rm -f "/usr/local/bin/vmrt-${f}"
 done
+run rm -rf /usr/local/lib/vmrt
 [ "$KEEP_CONFIG" -eq 1 ] && say "保留 $CONF（--keep-config）" || run rm -f "$CONF"
 run rm -f "$SWITCH_LOG"
 

@@ -5,6 +5,30 @@
 
 ## [Unreleased]
 
+主题：**入口收拢 + 配置单源 + 测试提速**。
+
+### Added
+
+- **`bin/vmrt` 唯一入口**：`run / status / doctor / config / url / verify / install / switch / uninstall`。
+  - `vmrt status`：一屏看清配置、服务、隧道（含状态缓存里的端口与 mux 套接字）、宿主机端口归属、本地服务；
+  - `vmrt doctor`：部署前体检（依赖 / 配置 / 私钥 / 本地服务 / SSH 连通性 / 宿主机 ss+curl），
+    探测复用 mux（~100ms）；
+  - 安装布局：`/usr/local/bin/vmrt` + `/usr/local/lib/vmrt/`（脚本与 `lib/`），
+    `dsh-tunnel.sh` / `vmrt-url` / `vmrt-verify` / `vmrt-status` / `vmrt-doctor` … 都是 3 行 shim；
+  - systemd unit 改为 `ExecStart=/usr/local/bin/vmrt run`。
+- `lib/common.sh`（日志/时间/状态读取/mux 复用）、`lib/config.sh`（配置唯一来源）。
+- `tests/cli.sh`：vmrt 入口测试（help/未知子命令/config/status/doctor/分派，11 项断言）。
+
+### Changed
+
+- **配置改为生成物**：`install-vm.sh` 每次整份重写 `/etc/default/dsh-tunnel`
+  （旧文件备份为 `.bak`，头部声明"勿手改"），`deploy.sh` 不再维护 awk 托管块，
+  只把 `local.env` 追加到末尾。配置漂移这一类问题从根上去掉。
+- **测试事件化**：`tests/lib.sh` 提供 `wait_until` / `wait_gone` / `wait_port_*`，
+  e2e 里固定 `sleep` 从 32s 降到 ~11s，轮询粒度 200ms → 50ms；等待失败信息更早给出。
+
+## [0.4.0] - 2026-12-08
+
 主题：**把"猜"换成"同步判定"** —— 隧道改为常驻主连接 + 动态转发。
 
 ### Changed

@@ -23,7 +23,6 @@ set -euo pipefail
 SRC_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 DESTDIR="${DESTDIR:-}"
 ROOT="${DESTDIR%/}"
-BIN_DST="$ROOT/usr/local/bin/dsh-tunnel.sh"
 UNIT_DIR="$ROOT/etc/systemd/system"
 DEFAULT_DST="$ROOT/etc/default/dsh-tunnel"
 
@@ -97,17 +96,38 @@ render() {  # render <模板> <目标>
       "$1" > "$2"
 }
 
-mkdir -p "$(dirname "$BIN_DST")" "$UNIT_DIR" "$(dirname "$DEFAULT_DST")"
+BIN_DIR="$ROOT/usr/local/bin"
+LIB_ROOT="$ROOT/usr/local/lib/vmrt"
+mkdir -p "$BIN_DIR" "$LIB_ROOT/lib" "$UNIT_DIR" "$(dirname "$DEFAULT_DST")"
 
-echo "[install-vm] 安装 $BIN_DST"
-install -m 0755 "$SRC_DIR/tunnel.sh" "$BIN_DST"
+echo "[install-vm] 安装入口 $BIN_DIR/vmrt"
+install -m 0755 "$SRC_DIR/bin/vmrt" "$BIN_DIR/vmrt"
 
-# 辅助命令：不装的话，用户删掉克隆目录后 README 里的 bash url.sh / verify.sh 就没了
-BIN_DIR="$(dirname "$BIN_DST")"
-for f in url.sh verify.sh setup-key.sh uninstall.sh; do
-  install -m 0755 "$SRC_DIR/$f" "$BIN_DIR/vmrt-${f%.sh}"
+echo "[install-vm] 安装实现脚本到 $LIB_ROOT"
+for f in tunnel.sh url.sh verify.sh setup-key.sh switch-now.sh deploy.sh uninstall.sh; do
+  install -m 0755 "$SRC_DIR/$f" "$LIB_ROOT/$f"
 done
-echo "[install-vm] 安装辅助命令：$BIN_DIR/vmrt-{url,verify,setup-key,uninstall}"
+for f in "$SRC_DIR"/lib/*.sh; do
+  install -m 0644 "$f" "$LIB_ROOT/lib/"
+done
+
+# 旧命令名保留为 shim：等价于 vmrt 的对应子命令
+write_shim() {  # write_shim <路径> <子命令>
+  {
+    printf '#!/usr/bin/env bash\n'
+    printf '# 兼容 shim：等价于 vmrt %s "$@"\n' "$2"
+    printf 'exec /usr/local/bin/vmrt %s "$@"\n' "$2"
+  } > "$1"
+  chmod 0755 "$1"
+}
+write_shim "$BIN_DIR/dsh-tunnel.sh" run
+for pair in "vmrt-url url" "vmrt-verify verify" "vmrt-setup-key setup-key" \
+            "vmrt-uninstall uninstall" "vmrt-status status" "vmrt-doctor doctor"; do
+  # shellcheck disable=SC2086
+  set -- $pair
+  write_shim "$BIN_DIR/$1" "$2"
+done
+echo "[install-vm] 兼容命令：dsh-tunnel.sh / vmrt-{url,verify,setup-key,uninstall,status,doctor}"
 
 for u in dsh-web dsh-tunnel; do
   echo "[install-vm] 生成 $UNIT_DIR/$u.service"
@@ -119,12 +139,28 @@ for u in dsh-web dsh-tunnel; do
   fi
 done
 
+# 配置是【生成物】：每次整份重写，避免"仓库和机器各改各的"漂移。
+# 本机差异写在仓库的 local.env，由 deploy.sh 追加到文件末尾（运行时 source，后者胜）。
 if [ -f "$DEFAULT_DST" ]; then
-  echo "[install-vm] 保留已有配置 $DEFAULT_DST（未覆盖）"
+  cp -a "$DEFAULT_DST" "$DEFAULT_DST.bak" 2>/dev/null || true
+  echo "[install-vm] 重写配置 $DEFAULT_DST（旧文件备份为 $DEFAULT_DST.bak）"
 else
-  echo "[install-vm] 生成默认配置 $DEFAULT_DST"
-  render "$SRC_DIR/dsh-tunnel.default" "$DEFAULT_DST" || die "渲染 $DEFAULT_DST 失败"
-  chmod 0644 "$DEFAULT_DST"
+  echo "[install-vm] 生成配置 $DEFAULT_DST"
+fi
+# 注意：不能 render 到 /dev/stdout —— 那会以 O_TRUNC 打开同一文件，把刚写的头部清掉
+render "$SRC_DIR/dsh-tunnel.default" "$DEFAULT_DST.tmp.$$.body" || die "渲染 $DEFAULT_DST 失败"
+{
+  printf '# ─────────────────────────────────────────────────────────────\n'
+  printf '# 本文件由 install-vm.sh / deploy.sh 生成，请勿手改。\n'
+  printf '# 本机差异写在仓库的 local.env，改完重跑： sudo bash deploy.sh\n'
+  printf '# ─────────────────────────────────────────────────────────────\n'
+  cat "$DEFAULT_DST.tmp.$$.body"
+} > "$DEFAULT_DST.tmp.$$" || die "渲染 $DEFAULT_DST 失败"
+rm -f "$DEFAULT_DST.tmp.$$.body"
+chmod 0644 "$DEFAULT_DST.tmp.$$"
+mv -f "$DEFAULT_DST.tmp.$$" "$DEFAULT_DST"
+if grep -nE '@[A-Z_]+@' "$DEFAULT_DST"; then
+  die "$DEFAULT_DST 里残留未替换的占位符（见上面几行）"
 fi
 
 if command -v systemd-analyze >/dev/null 2>&1; then

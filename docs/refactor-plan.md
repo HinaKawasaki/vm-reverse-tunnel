@@ -10,8 +10,8 @@
 | 2 | 配置单源：安装时把 `vmrt.conf` + `local.conf` 整份渲染成 `/etc/default/dsh-tunnel`，删掉 `deploy.sh` 的托管块 | 消灭"仓库与机器各改各的" | 中：现网手改过的配置会被覆盖 | 待做 |
 | 3 | 探测复用：隧道侧随主连接完成；`verify.sh` 复用 mux 套接字（798ms → 401ms），`url.sh` 直接读状态（674ms → 46ms） | url/verify 快 2–15 倍 | 低：socket 路径与清理 | **已完成** |
 | 4 | 状态缓存：daemon 写 `…/vm-reverse-tunnel/state`（端口/mux 套接字/pid），CLI 直接读 | `vmrt url` 674ms → 46ms | 低 | **已完成** |
-| 5 | 入口合并：`vmrt <verb>` + `lib/` 拆分 + 旧命令 shim | 可读性/可维护性 | 中：改动面广，需在 1–4 之后 | 待做 |
-| 6 | 测试事件化：`tests/lib.sh` 的 `wait_until`，e2e 从 2–4 分钟降到 <60s | CI 与本地反馈速度 | 低 | 待做（本次新增 `tests/connect.sh` 是第一步） |
+| 5 | 入口合并：`vmrt <verb>` + `lib/` 拆分 + `status`/`doctor` + 旧命令 shim | 可读性/可维护性 | 中：改动面广 | **已完成** |
+| 6 | 测试事件化：`tests/lib.sh` 的 `wait_until`，e2e 固定 sleep 32s → ~11s | CI 与本地反馈速度 | 低 | **已完成**（e2e 需 CI 实测） |
 
 ## 第 1 步的验收（本次）
 

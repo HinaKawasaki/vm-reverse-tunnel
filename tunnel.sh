@@ -32,39 +32,19 @@
 # ============================================================================
 set -u
 
-# ── 默认值：宿主机地址 = 本机默认网关（libvirt NAT 下它就是宿主机）─────────
-default_gateway() { ip route show default 2>/dev/null | awk '{print $3; exit}'; }
-
-# ── 配置 ────────────────────────────────────────────────────────────────────
-CONF="${DSH_TUNNEL_CONF:-/etc/default/dsh-tunnel}"   # 测试/预演可指向别处（或 /dev/null）
-# shellcheck disable=SC1090
-[ -r "$CONF" ] && . "$CONF"
-
-SSH_HOST="${SSH_HOST:-$(default_gateway)}"                  # 宿主机地址（默认取默认网关）
-SSH_PORT="${SSH_PORT:-22}"                                  # 宿主机 sshd 端口
-SSH_USER="${SSH_USER:-$(id -un)}"                           # 宿主机登录账号
-SSH_KEY="${SSH_KEY:-$HOME/.ssh/dsh-remote}"                 # 私钥（免密，方向：虚拟机 → 宿主机）
-LOCAL_ADDR="${LOCAL_ADDR:-127.0.0.1}"                       # 虚拟机上本地服务的地址
-LOCAL_PORT="${LOCAL_PORT:-3080}"                            # 虚拟机上本地服务的端口
-HOST_ADDR="${HOST_ADDR:-127.0.0.1}"                         # 宿主机上隧道的绑定地址（局域网用 0.0.0.0）
-HOST_PORT_CANDIDATES="${HOST_PORT_CANDIDATES:-3080 3000}"   # 宿主机落地端口，按优先级排列
-RETRY_SEC="${RETRY_SEC:-3}"                                 # 重连间隔
-UPGRADE_CHECK_SEC="${UPGRADE_CHECK_SEC:-60}"                # 回退状态下检查首选端口是否空出的间隔
-HEALTH_CHECK_SEC="${HEALTH_CHECK_SEC:-3}"                   # 隧道存活期回探本地服务的间隔
-SSH_CONNECT_TIMEOUT="${SSH_CONNECT_TIMEOUT:-10}"
-MASTER_WAIT_SEC="${MASTER_WAIT_SEC:-8}"                     # 等 SSH 主连接就绪的上限
-MUX_TIMEOUT_SEC="${MUX_TIMEOUT_SEC:-10}"                    # 单次 -O 操作的上限（防挂死）
-DSH_POLL_SEC="${DSH_POLL_SEC:-2}"                           # 等本地服务就绪的轮询间隔
-SERVICE_LABEL="${SERVICE_LABEL:-本地服务}"                    # 日志里怎么称呼被守护的服务
-HEALTH_URL="${HEALTH_URL:-}"                                # 可选：用 HTTP 探活替代 TCP 连通性
-LOCK_FILE="${LOCK_FILE:-}"                                  # 单实例锁文件；留空=自动挑一个可写路径
-STATE_DIR="${STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/vm-reverse-tunnel}"  # 状态缓存目录
-STATE_FILE="${STATE_FILE:-$STATE_DIR/state}"                # 给 vmrt-url / vmrt-verify 读，省掉一次 SSH
-READY_GRACE="${READY_GRACE:-}"                              # 已废弃（v0.4）：建连改为同步判定，本项不再生效
-
-# ── 工具 ────────────────────────────────────────────────────────────────────
-log() { printf '%s [dsh-tunnel] %s\n' "$(date '+%F %T')" "$*"; }
-now_ms() { date +%s%3N 2>/dev/null || printf '%s' $(( SECONDS * 1000 )); }
+# ── 共用库：common.sh（日志/时间/工具）+ config.sh（唯一配置来源）───────────
+SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+LIB_DIR=""
+for _d in "$SELF_DIR/lib" "$SELF_DIR"; do
+  if [ -r "$_d/common.sh" ] && [ -r "$_d/config.sh" ]; then LIB_DIR="$_d"; break; fi
+done
+[ -n "$LIB_DIR" ] || { echo "错误：找不到 lib/common.sh 与 lib/config.sh" >&2; exit 1; }
+# shellcheck source=lib/common.sh
+. "$LIB_DIR/common.sh"
+# shellcheck source=lib/config.sh
+. "$LIB_DIR/config.sh"
+# shellcheck disable=SC2034  # 由 lib/common.sh 的 log() 使用
+LOG_TAG=dsh-tunnel
 
 SSH_OPTS=(
   -o ExitOnForwardFailure=yes
@@ -94,8 +74,6 @@ svc_ready() {
     (exec 3<>"/dev/tcp/${LOCAL_ADDR}/${LOCAL_PORT}") >/dev/null 2>&1
   fi
 }
-
-preferred_port() { printf '%s\n' "${HOST_PORT_CANDIDATES%% *}"; }
 
 # ── 状态缓存（供 CLI 工具读取）──────────────────────────────────────────────
 # vmrt-url / vmrt-verify 每次自己建 SSH 连接要 450ms；这里把"隧道现在落在哪、

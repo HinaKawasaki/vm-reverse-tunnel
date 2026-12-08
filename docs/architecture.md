@@ -72,18 +72,22 @@ WAIT_SVC ──(本地端口可连)──▶ START_MASTER ──(ssh -O check �
 ## 目标结构（重构完成后）
 
 ```
-bin/vmrt              唯一入口，只做 dispatch
-lib/common.sh         log/die/usage/wait_until
-lib/config.sh         读配置 + 校验（唯一来源）
-lib/tunnel.sh         状态机（现在的 main 循环）
-lib/remote.sh         所有 ssh 调用（含 ControlMaster、端口探测）
-lib/install.sh        install/switch/uninstall/unit 渲染
-config/vmrt.conf      通用配置模板
-tests/{lib,connect,e2e,install}.sh
-compat/               旧命令名 shim（各 5 行）
+bin/vmrt              唯一入口：dispatch + status/doctor/config
+lib/common.sh         日志、时间、状态缓存读取、mux 复用
+lib/config.sh         配置唯一来源（/etc/default/dsh-tunnel + 默认值）
+tunnel.sh             守护进程本体（vmrt run → lib/daemon 逻辑）
+url.sh / verify.sh    工具（vmrt url / verify 调它们）
+switch-now.sh         vmrt switch（迁移）
+deploy.sh / install-vm.sh / uninstall.sh / setup-key.sh
+tests/{lib,connect,url,cli,units,deploy,e2e}.sh
 ```
 
-对外只有：`vmrt install|switch|status|url|verify|doctor|uninstall|run`。
+对外只有：`vmrt run|status|doctor|config|url|verify|install|switch|uninstall`。
+旧命令名（`dsh-tunnel.sh`、`vmrt-url` …）在安装时生成为 3 行 shim。
+
+**为什么 url/verify 还留在独立脚本里**：它们已经是可单独运行、单独测试的工具，
+强行并进 vmrt 只增加耦合；vmrt 只负责"入口 + 新能力（status/doctor）"。
+将来若要彻底合并，再按同样方式加测试即可。
 
 ## 为什么暂时不换语言
 

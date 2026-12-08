@@ -37,7 +37,10 @@ fi
 
 for f in "etc/systemd/system/dsh-web.service" \
          "etc/systemd/system/dsh-tunnel.service" \
+         "usr/local/bin/vmrt" \
          "usr/local/bin/dsh-tunnel.sh" \
+         "usr/local/lib/vmrt/tunnel.sh" \
+         "usr/local/lib/vmrt/lib/common.sh" \
          "etc/default/dsh-tunnel"; do
   [ -e "$STAGE/$f" ] && ok "生成 $f" || bad "缺少 $f"
 done
@@ -64,8 +67,8 @@ else
 fi
 
 sec "3. ExecStart / 用户 / 端口"
-if grep -q '^ExecStart=/usr/local/bin/dsh-tunnel.sh$' "$UNIT_DIR/dsh-tunnel.service"; then
-  ok "dsh-tunnel 的 ExecStart 指向 /usr/local/bin/dsh-tunnel.sh"
+if grep -q '^ExecStart=/usr/local/bin/vmrt run$' "$UNIT_DIR/dsh-tunnel.service"; then
+  ok "dsh-tunnel 的 ExecStart 指向 vmrt run"
 else
   bad "dsh-tunnel ExecStart 不对：$(grep '^ExecStart=' "$UNIT_DIR/dsh-tunnel.service")"
 fi
@@ -79,10 +82,12 @@ if grep -q "^User=$(id -un)$" "$UNIT_DIR/dsh-web.service"; then
 else
   bad "User= 渲染错误：$(grep '^User=' "$UNIT_DIR/dsh-web.service")"
 fi
-if [ "$(stat -c %a "$STAGE/usr/local/bin/dsh-tunnel.sh")" = "755" ]; then
-  ok "隧道脚本权限 0755"
+if [ "$(stat -c %a "$STAGE/usr/local/bin/vmrt")" = "755" ] \
+   && [ "$(stat -c %a "$STAGE/usr/local/lib/vmrt/tunnel.sh")" = "755" ] \
+   && [ "$(stat -c %a "$STAGE/usr/local/bin/dsh-tunnel.sh")" = "755" ]; then
+  ok "入口 / 实现脚本 / shim 权限都是 0755"
 else
-  bad "隧道脚本权限是 $(stat -c %a "$STAGE/usr/local/bin/dsh-tunnel.sh")，应为 755"
+  bad "权限不对：vmrt=$(stat -c %a "$STAGE/usr/local/bin/vmrt") lib=$(stat -c %a "$STAGE/usr/local/lib/vmrt/tunnel.sh") shim=$(stat -c %a "$STAGE/usr/local/bin/dsh-tunnel.sh")"
 fi
 
 sec "4. systemd-analyze verify"
