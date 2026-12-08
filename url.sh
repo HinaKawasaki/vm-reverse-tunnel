@@ -109,8 +109,10 @@ if [ -z "$TOKEN" ]; then
 fi
 
 if [ -n "${TOKEN:-}" ]; then
-  mkdir -p "$STATE_DIR" 2>/dev/null && printf '%s\n' "$TOKEN" > "$TOKEN_CACHE" 2>/dev/null \
-    && chmod 600 "$TOKEN_CACHE" 2>/dev/null
+  # 缓存不是必需的：目录不可写（比如 CLI 与 daemon 不同用户）就跳过，
+  # 但别把重定向失败的报错漏到 stderr —— 那只是噪音。
+  { mkdir -p "$STATE_DIR" && printf '%s\n' "$TOKEN" > "$TOKEN_CACHE" \
+      && chmod 600 "$TOKEN_CACHE"; } 2>/dev/null || true
 fi
 
 if [ -z "${TOKEN:-}" ]; then

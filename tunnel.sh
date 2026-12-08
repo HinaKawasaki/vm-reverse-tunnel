@@ -104,7 +104,7 @@ write_state() {
   local tmp
   mkdir -p "$STATE_DIR" 2>/dev/null || return 0
   tmp="$STATE_FILE.tmp.$$"
-  {
+  { {
     printf '# 由 dsh-tunnel.sh 自动写入（%s），勿手改\n' "$(date '+%F %T')"
     printf 'STATE_TIME=%s\n'     "$(date +%s)"
     printf 'STATE_PID=%s\n'      "$$"
@@ -115,7 +115,7 @@ write_state() {
     printf 'STATE_SSH_USER=%s\n' "$SSH_USER"
     printf 'STATE_LOCAL_PORT=%s\n' "$LOCAL_PORT"
     printf 'STATE_LABEL=%s\n'    "$SERVICE_LABEL"
-  } >"$tmp" 2>/dev/null || { rm -f "$tmp"; return 0; }
+  } >"$tmp"; } 2>/dev/null || { rm -f "$tmp"; return 0; }
   chmod 600 "$tmp" 2>/dev/null
   mv -f "$tmp" "$STATE_FILE" 2>/dev/null || rm -f "$tmp"
 }
