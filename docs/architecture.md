@@ -58,6 +58,35 @@ WAIT_SVC ──(本地端口可连)──▶ START_MASTER ──(ssh -O check �
 9. **状态缓存只由 daemon 写**：`$XDG_STATE_HOME/vm-reverse-tunnel/state` 记录当前端口与
    mux 套接字；CLI 只读不写（token 缓存除外，由 `url.sh` 自行维护）。
 
+## 单实例边界（现状，v0.5.1）
+
+一个 `dsh-tunnel` 实例 = **一个本地服务 → 一台宿主机 → 一个落地端口**（候选端口只用于回退）。
+
+先纠正一个常见误解：不是"把服务推给设备"。guest 主动拨出，在宿主机上**开一个监听端口**，
+访问它就转发回 guest 的 `LOCAL_ADDR:LOCAL_PORT`；宿主机上不跑服务，只做转发。
+**多个客户端可以同时访问同一个落地端口**——这不属于"多"，本来就是监听语义。
+
+限制来自四处单数：
+
+- `LOCK_FILE`：默认全局一把锁，第二份实例会被挡下（防止互抢落地端口）；
+- `/etc/default/dsh-tunnel`：只有一组 `SSH_HOST` / `LOCAL_PORT` / `HOST_PORT_CANDIDATES`；
+- `…/vm-reverse-tunnel/state`：只记一个端口 + 一个 mux 套接字；
+- `dsh-tunnel.service`：单一 unit；`vmrt status/url/verify` 也按单隧道写的。
+
+硬跑多份技术上可行（换 `DSH_TUNNEL_CONF` + `LOCK_FILE` + `STATE_DIR` + 不同落地端口），
+但 unit、CLI、状态展示都不认它，属于"能跑但没人管"，不建议。
+
+### 扩展路径（真要做时再选）
+
+| 想要的“多” | 现状 | 改动量 | 关键点 |
+|---|---|---|---|
+| 多客户端访问同一端口 | 支持 | 0 | 端口是监听，天然多客户端 |
+| 一台宿主机 → 多个服务 | 不支持 | **小**（半天到一天） | 一条 mux 连接可挂多个 `-O forward`；每个服务独立的候选/回退/升级；配置改成“服务名:本地端口:候选端口”列表，state 按服务一条，`vmrt status` 分组 |
+| 一个服务 → 多台宿主机 | 不支持 | 中 | 每台一条主连接；配置按目标分组；unit 改模板 `dsh-tunnel@<host>.service`；状态按宿主聚合 |
+| N 服务 × M 主机 | 不支持 | 大（supervisor 范围） | 配置/状态/CLI 都要重新设计；这时更该考虑 Go 单二进制 |
+
+判断标准：只做 2–3 个服务，bash 扩一下够；要做矩阵 + 面板，再换语言。
+
 ## 已知的结构问题（重构要解决的）
 
 | 问题 | 现状 | 目标 |
