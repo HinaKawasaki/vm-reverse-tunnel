@@ -94,7 +94,7 @@ sec "4. systemd-analyze verify"
 if command -v systemd-analyze >/dev/null 2>&1; then
   # DESTDIR 里 ExecStart 还没进 /usr/local/bin，这条警告属预期
   out=$(systemd-analyze verify "$UNIT_DIR/dsh-web.service" "$UNIT_DIR/dsh-tunnel.service" 2>&1 \
-        | grep -v 'is not executable' || true)
+        | grep -vE 'is not executable|Failed to locate executable' || true)
   if [ -z "$out" ]; then
     ok "systemd-analyze verify 无告警"
   else

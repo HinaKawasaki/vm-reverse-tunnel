@@ -167,7 +167,7 @@ if command -v systemd-analyze >/dev/null 2>&1; then
   echo "[install-vm] unit 校验："
   # DESTDIR 预演模式下 ExecStart 指向的文件还没进 /usr/local/bin，忽略这一条
   systemd-analyze verify "$UNIT_DIR/dsh-web.service" "$UNIT_DIR/dsh-tunnel.service" 2>&1 \
-    | grep -v 'is not executable' || true
+    | grep -vE 'is not executable|Failed to locate executable' || true
 fi
 
 if [ -z "$DESTDIR" ]; then
