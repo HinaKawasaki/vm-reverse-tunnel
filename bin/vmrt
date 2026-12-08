@@ -116,6 +116,8 @@ cmd_status() {
 # ── doctor ──────────────────────────────────────────────────────────────────
 cmd_doctor() {
   local fails=0 c code
+  # 先读状态，后面的 mux_opts 才能复用主连接（省掉两次 ~450ms 握手）
+  read_state >/dev/null 2>&1 || true
   chk() {  # chk <说明> <状态 0/1> [补充]
     if [ "$2" -eq 0 ]; then printf '  \033[32m✓\033[0m %s\n' "$1"
     else printf '  \033[31m✗\033[0m %s%s\n' "$1" "${3:+  （$3）}"; fails=$((fails+1)); fi
@@ -167,7 +169,7 @@ cmd_doctor() {
   done
 
   printf '\n== 状态缓存 ==\n'
-  if read_state; then
+  if [ "${STATE_FOUND:-0}" = "1" ]; then
     printf '  \033[32m✓\033[0m 运行中：pid %s，端口 %s\n' "$STATE_PID" "$STATE_PORT"
   else
     printf '  \033[33m•\033[0m 暂无可用状态（隧道可能没在跑）\n'
