@@ -8,7 +8,7 @@
 | 项 | 值 |
 |---|---|
 | guest | KVM 虚拟机，Debian 13，bash 5.x |
-| host | 172.16.3.1，sshd 端口 2604，OpenSSH 10.2p1 |
+| host | KVM 宿主机，sshd 端口 2604，OpenSSH 10.2p1 |
 | 网络 | RTT 0.19–0.28 ms（`ping`） |
 | 客户端 | OpenSSH 10.0p2 Debian |
 
