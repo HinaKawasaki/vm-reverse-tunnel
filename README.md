@@ -149,7 +149,8 @@ units/dsh-tunnel.service.in   # 隧道守护（模板）
 | `HEALTH_URL` | 空 | 设了就用 HTTP 探活替代 TCP 连通性判断（能识别"端口开着但服务 500"） |
 | `HEALTH_CHECK_SEC` | `3` | 隧道存活期回探本地服务的间隔 |
 | `LOCK_FILE` | 自动 | 单实例锁文件；非 root 时自动退到 `$TMPDIR` |
-| `READY_GRACE` / `RETRY_SEC` / `UPGRADE_CHECK_SEC` … | `4` / `3` / `60` | 时序参数，一般不用动 |
+| `CONNECT_SETTLE_MS` | `400` | ssh 存活多少毫秒即判定"已建立"；端口被占会在此之前被回绝并换候选 |
+| `RETRY_SEC` / `UPGRADE_CHECK_SEC` … | `3` / `60` | 时序参数，一般不用动 |
 
 改完执行 `sudo systemctl restart dsh-tunnel.service`。
 

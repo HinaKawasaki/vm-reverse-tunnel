@@ -122,11 +122,11 @@ unsquat() { [ -n "$SQUAT_PID" ] && kill "$SQUAT_PID" 2>/dev/null; wait "$SQUAT_P
 
 start_tunnel() {  # start_tunnel <升级检查间隔>
   : >"$W/tun.log"
-  env -i PATH="$PATH" HOME="$HOME" \
+  env -i PATH="$PATH" HOME="$HOME" DSH_TUNNEL_CONF=/dev/null \
       SSH_HOST="$SSH_HOST_T" SSH_PORT="$SSH_PORT_T" SSH_USER="$SSH_USER_T" SSH_KEY="$SSH_KEY_T" \
       LOCAL_ADDR=127.0.0.1 LOCAL_PORT="$LOCAL_PORT_T" HOST_ADDR=127.0.0.1 \
       HOST_PORT_CANDIDATES="$PREFERRED $FALLBACK" \
-      READY_GRACE=2 RETRY_SEC=2 DSH_POLL_SEC=1 UPGRADE_CHECK_SEC="${1:-999}" \
+      CONNECT_SETTLE_MS=200 RETRY_SEC=2 DSH_POLL_SEC=1 UPGRADE_CHECK_SEC="${1:-999}" \
       LOCK_FILE="$W/lock" \
       setsid bash "$TUNNEL_SH" >>"$W/tun.log" 2>&1 &
   TUN_PID=$!
@@ -172,8 +172,15 @@ sec "S2. 首选端口被占 → 自动回退到 $FALLBACK"
 stop_tunnel
 listening "$PREFERRED" && sleep 1
 squat "$PREFERRED" || bad "占位进程起不来"
+t0=$SECONDS
 start_tunnel
-if wait_log "落地端口 ${PREFERRED} 建立失败" 15; then ok "首选端口失败被识别（不是误判成功）"; else bad "没有识别出首选端口被占"; show_log; fi
+if wait_log "落地端口 ${PREFERRED} (已被占用|建立失败)" 15; then
+  dt=$((SECONDS-t0))
+  ok "首选端口失败被识别（不是误判成功）"
+  [ "$dt" -lt 3 ] && ok "占用判定用了 ${dt}s（<3s，旧实现固定 4s）" || bad "占用判定用了 ${dt}s，太慢"
+else
+  bad "没有识别出首选端口被占"; show_log
+fi
 if wait_log "隧道已建立" 15; then ok "自动尝试下一个候选并建立"; else bad "回退失败"; show_log; fi
 if grep -q "宿主机 127.0.0.1:${FALLBACK}" "$W/tun.log"; then ok "确实落在回退端口 $FALLBACK"; else bad "没有落在 $FALLBACK"; show_log; fi
 [ "$(serving "$FALLBACK")" = "200" ] && ok "回退端口端到端 HTTP 200" || bad "回退端口不通"
@@ -262,11 +269,11 @@ chmod +x "$W/bin/ssh"
 start_backend
 squat "$PREFERRED"
 : >"$W/tun.log"
-env -i PATH="$W/bin:$PATH" HOME="$HOME" \
+env -i PATH="$W/bin:$PATH" HOME="$HOME" DSH_TUNNEL_CONF=/dev/null \
     SSH_HOST="$SSH_HOST_T" SSH_PORT="$SSH_PORT_T" SSH_USER="$SSH_USER_T" SSH_KEY="$SSH_KEY_T" \
     LOCAL_ADDR=127.0.0.1 LOCAL_PORT="$LOCAL_PORT_T" HOST_ADDR=127.0.0.1 \
     HOST_PORT_CANDIDATES="$PREFERRED $FALLBACK" \
-    READY_GRACE=2 RETRY_SEC=2 DSH_POLL_SEC=1 UPGRADE_CHECK_SEC=4 LOCK_FILE="$W/lock" \
+    CONNECT_SETTLE_MS=200 RETRY_SEC=2 DSH_POLL_SEC=1 UPGRADE_CHECK_SEC=4 LOCK_FILE="$W/lock" \
     setsid bash "$TUNNEL_SH" >>"$W/tun.log" 2>&1 &
 TUN_PID=$!
 wait_log "隧道已建立.*${FALLBACK}" 20 || { bad "没能先落到回退端口，S6 无法判定"; show_log; }
@@ -287,11 +294,11 @@ stop_tunnel; unsquat 2>/dev/null; sleep 1
 [ -n "$BACKEND_PID" ] || start_backend
 run_with_health() {  # run_with_health <健康检查 URL>
   : >"$W/tun.log"
-  env -i PATH="$PATH" HOME="$HOME" \
+  env -i PATH="$PATH" HOME="$HOME" DSH_TUNNEL_CONF=/dev/null \
       SSH_HOST="$SSH_HOST_T" SSH_PORT="$SSH_PORT_T" SSH_USER="$SSH_USER_T" SSH_KEY="$SSH_KEY_T" \
       LOCAL_ADDR=127.0.0.1 LOCAL_PORT="$LOCAL_PORT_T" HOST_ADDR=127.0.0.1 \
       HOST_PORT_CANDIDATES="$PREFERRED $FALLBACK" \
-      READY_GRACE=2 RETRY_SEC=2 DSH_POLL_SEC=1 UPGRADE_CHECK_SEC=999 \
+      CONNECT_SETTLE_MS=200 RETRY_SEC=2 DSH_POLL_SEC=1 UPGRADE_CHECK_SEC=999 \
       LOCK_FILE="$W/lock" HEALTH_URL="$1" SERVICE_LABEL="假后端" \
       setsid bash "$TUNNEL_SH" >>"$W/tun.log" 2>&1 &
   TUN_PID=$!
@@ -319,11 +326,11 @@ unsquat; sleep 1
 [ -n "$BACKEND_PID" ] || start_backend
 start_tunnel 999
 if wait_log "隧道已建立" 20; then ok "第一个实例正常建立"; else bad "第一个实例没建起来"; show_log; fi
-out=$(env -i PATH="$PATH" HOME="$HOME" \
+out=$(env -i PATH="$PATH" HOME="$HOME" DSH_TUNNEL_CONF=/dev/null \
       SSH_HOST="$SSH_HOST_T" SSH_PORT="$SSH_PORT_T" SSH_USER="$SSH_USER_T" SSH_KEY="$SSH_KEY_T" \
       LOCAL_ADDR=127.0.0.1 LOCAL_PORT="$LOCAL_PORT_T" HOST_ADDR=127.0.0.1 \
       HOST_PORT_CANDIDATES="$PREFERRED $FALLBACK" \
-      READY_GRACE=2 RETRY_SEC=2 DSH_POLL_SEC=1 UPGRADE_CHECK_SEC=999 LOCK_FILE="$W/lock" \
+      CONNECT_SETTLE_MS=200 RETRY_SEC=2 DSH_POLL_SEC=1 UPGRADE_CHECK_SEC=999 LOCK_FILE="$W/lock" \
       timeout 6 bash "$TUNNEL_SH" 2>&1); rc=$?
 if [ "$rc" -eq 0 ] && printf '%s' "$out" | grep -q "已有实例在运行"; then
   ok "第二个实例检测到锁后立即退出（rc=0）"
@@ -344,11 +351,11 @@ stop_tunnel; unsquat 2>/dev/null
 DEF_LOCK="${TMPDIR:-/tmp}/dsh-tunnel.$(id -u).lock"
 rm -f "$DEF_LOCK"
 : >"$W/tun.log"
-env -i PATH="$PATH" HOME="$HOME" \
+env -i PATH="$PATH" HOME="$HOME" DSH_TUNNEL_CONF=/dev/null \
     SSH_HOST="$SSH_HOST_T" SSH_PORT="$SSH_PORT_T" SSH_USER="$SSH_USER_T" SSH_KEY="$SSH_KEY_T" \
     LOCAL_ADDR=127.0.0.1 LOCAL_PORT="$LOCAL_PORT_T" HOST_ADDR=127.0.0.1 \
     HOST_PORT_CANDIDATES="$PREFERRED $FALLBACK" \
-    READY_GRACE=2 RETRY_SEC=2 DSH_POLL_SEC=1 UPGRADE_CHECK_SEC=999 \
+    CONNECT_SETTLE_MS=200 RETRY_SEC=2 DSH_POLL_SEC=1 UPGRADE_CHECK_SEC=999 \
     setsid bash "$TUNNEL_SH" >>"$W/tun.log" 2>&1 &
 TUN_PID=$!
 if wait_log "隧道已建立" 20; then ok "未指定 LOCK_FILE 也能正常建立"; else bad "没建立起来"; show_log; fi

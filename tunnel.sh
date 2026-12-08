@@ -9,8 +9,10 @@
 #
 #  行为：
 #    1. 轮询虚拟机 127.0.0.1:LOCAL_PORT（bash /dev/tcp），服务没起来就等；
-#    2. 按 HOST_PORT_CANDIDATES 顺序尝试建立反向隧道，第一个连得住 READY_GRACE
-#       秒的视为成功（足以区分「端口被占用秒退」和「真的连上了」）；
+#    2. 按 HOST_PORT_CANDIDATES 顺序尝试建立反向隧道。端口被占时 sshd 会回绝
+#       tcpip-forward，ssh 在 stderr 打印 "remote port forwarding failed" 并退出
+#       —— 这是确定性信号，据此立刻换下一个候选（旧实现是"连上后睡 READY_GRACE
+#       秒看它死没死"，每次白等 4 秒，见 docs/port-strategy.md）；
 #    3. 隧道存活期间每 HEALTH_CHECK_SEC 秒回探一次本地服务：服务挂了就主动
 #       断开隧道触发重连，避免宿主机端口"假活着"（能连上但 502/refused）；
 #    4. 隧道断开 → sleep RETRY_SEC → 回到第 1 步；
@@ -30,7 +32,7 @@ set -u
 default_gateway() { ip route show default 2>/dev/null | awk '{print $3; exit}'; }
 
 # ── 配置 ────────────────────────────────────────────────────────────────────
-CONF=/etc/default/dsh-tunnel
+CONF="${DSH_TUNNEL_CONF:-/etc/default/dsh-tunnel}"   # 测试/预演可用 DSH_TUNNEL_CONF 指向别处（或 /dev/null）
 # shellcheck disable=SC1090
 [ -r "$CONF" ] && . "$CONF"
 
@@ -42,7 +44,11 @@ LOCAL_ADDR="${LOCAL_ADDR:-127.0.0.1}"                       # 虚拟机上本地
 LOCAL_PORT="${LOCAL_PORT:-3080}"                            # 虚拟机上本地服务的端口
 HOST_ADDR="${HOST_ADDR:-127.0.0.1}"                         # 宿主机上隧道的绑定地址（局域网用 0.0.0.0）
 HOST_PORT_CANDIDATES="${HOST_PORT_CANDIDATES:-3080 3000}"   # 宿主机落地端口，按优先级排列
-READY_GRACE="${READY_GRACE:-4}"                             # 建连后观察几秒判定成功
+# 建连判定：ssh 起来后存活多少毫秒即视为"已建立"（端口被占会在此之前就被回绝）。
+# 旧配置里的 READY_GRACE 只作兼容：设了它就用它换算成毫秒，否则默认 400ms。
+READY_GRACE="${READY_GRACE:-}"                              # 已废弃，见上
+CONNECT_SETTLE_MS="${CONNECT_SETTLE_MS:-${READY_GRACE:+$(( READY_GRACE * 1000 ))}}"
+CONNECT_SETTLE_MS="${CONNECT_SETTLE_MS:-400}"
 RETRY_SEC="${RETRY_SEC:-3}"                                 # 重连间隔
 UPGRADE_CHECK_SEC="${UPGRADE_CHECK_SEC:-60}"                # 回退状态下检查首选端口是否空出的间隔
 HEALTH_CHECK_SEC="${HEALTH_CHECK_SEC:-3}"                   # 隧道存活期回探本地服务的间隔
@@ -83,6 +89,35 @@ svc_ready() {
 }
 
 preferred_port() { printf '%s\n' "${HOST_PORT_CANDIDATES%% *}"; }
+
+# ── 建连判定（见 docs/port-strategy.md）──────────────────────────────────────
+# 端口被占时 sshd 回绝 tcpip-forward，ssh 在 stderr 打印
+#   Warning: remote port forwarding failed for listen port <N>
+# 并以非 0 退出。读这个信号比"等几秒看它死没死"又快又不猜。
+FORWARD_ELAPSED_MS=0
+
+forward_rejected() {
+  [ -n "${1:-}" ] && [ -s "$1" ] || return 1
+  case "$( <"$1" )" in
+    *"remote port forwarding failed"*) return 0 ;;
+  esac
+  return 1
+}
+
+# 返回 0=已建立；1=失败（被回绝 / 连不上），调用方负责收尸。
+# 每 50ms 看一次：进程死没死、stderr 有没有回绝信息、存活够不够 settle。
+wait_forward_up() {
+  local pid="$1" errf="$2" i=0 settle=$(( CONNECT_SETTLE_MS / 50 ))
+  [ "$settle" -ge 1 ] || settle=1
+  while :; do
+    FORWARD_ELAPSED_MS=$(( i * 50 ))
+    kill -0 "$pid" 2>/dev/null || return 1
+    forward_rejected "$errf" && return 1
+    [ "$i" -ge "$settle" ] && return 0
+    sleep 0.05
+    i=$(( i + 1 ))
+  done
+}
 
 # ── 单实例锁：避免手动实例与 systemd 实例互抢端口 ───────────────────────────
 acquire_lock() {
@@ -165,12 +200,13 @@ trap cleanup TERM INT
 
 # ── 主循环 ──────────────────────────────────────────────────────────────────
 main() {
-  local pref port pid rc established
+  local pref port pid rc established errf
   acquire_lock
   if [ -n "$HEALTH_URL" ] && ! command -v curl >/dev/null 2>&1; then
     log "错误：设置了 HEALTH_URL 但没有 curl，无法做健康检查"
     exit 1
   fi
+  case "$CONNECT_SETTLE_MS" in ''|*[!0-9]*) CONNECT_SETTLE_MS=400 ;; esac
   pref=$(preferred_port)
   log "启动：${SSH_USER}@${SSH_HOST}:${SSH_PORT}  ←  落地端口候选 [${HOST_PORT_CANDIDATES}]  →  ${LOCAL_ADDR}:${LOCAL_PORT}（绑定 ${HOST_ADDR}）"
 
@@ -183,17 +219,17 @@ main() {
     established=0
     for port in $HOST_PORT_CANDIDATES; do
       log "尝试反向隧道 ${HOST_ADDR}:${port} -> ${LOCAL_ADDR}:${LOCAL_PORT}"
+      errf=$(mktemp "${TMPDIR:-/tmp}/dsh-tunnel.XXXXXX.err" 2>/dev/null) || errf=/dev/null
       ssh -N -T "${SSH_OPTS[@]}" \
         -R "${HOST_ADDR}:${port}:${LOCAL_ADDR}:${LOCAL_PORT}" \
-        "$SSH_USER@$SSH_HOST" &
+        "$SSH_USER@$SSH_HOST" 2>"$errf" &
       pid=$!
       TUNNEL_PID=$pid
 
-      sleep "$READY_GRACE"
-      if kill -0 "$pid" 2>/dev/null; then
+      if wait_forward_up "$pid" "$errf"; then
         established=1
         CURRENT_PORT=$port
-        log "隧道已建立（ssh pid ${pid}，宿主机 ${HOST_ADDR}:${port} -> 本地服务 ${LOCAL_ADDR}:${LOCAL_PORT}）"
+        log "隧道已建立（ssh pid ${pid}，宿主机 ${HOST_ADDR}:${port} -> 本地服务 ${LOCAL_ADDR}:${LOCAL_PORT}，${FORWARD_ELAPSED_MS}ms）"
         start_watchdog "$port" "$pref" "$pid"
 
         # 存活期健康检查：本地服务挂了就主动断隧道，别让宿主机端口"假活着"
@@ -207,15 +243,36 @@ main() {
           fi
         done
 
-        wait "$pid"
+        wait "$pid" 2>/dev/null
         rc=$?
         stop_watchdog
+
+        # 慢链路上 settle 可能抢跑：ssh 稍后才报"端口被占"。此时按【候选失败】处理，
+        # 继续下一个候选 —— 不能回到最外层重连，否则会永远卡在首选端口上。
+        if forward_rejected "$errf"; then
+          log "落地端口 ${port} 实际已被占用（建立后立刻被回绝），尝试下一个候选"
+          rm -f "$errf"
+          TUNNEL_PID=""
+          CURRENT_PORT=""
+          established=0
+          continue
+        fi
         log "隧道断开（ssh 退出码 ${rc}），${RETRY_SEC}s 后重连"
+        rm -f "$errf"
         break
       fi
 
+      # 失败：收尸 + 说清原因（被占 / 连不上），然后试下一个候选
+      kill -TERM "$pid" 2>/dev/null
       wait "$pid" 2>/dev/null
-      log "落地端口 ${port} 建立失败（多半已被占用），尝试下一个候选"
+      rc=$?
+      if forward_rejected "$errf"; then
+        log "落地端口 ${port} 已被占用（sshd 回绝转发，${FORWARD_ELAPSED_MS}ms），尝试下一个候选"
+      else
+        log "落地端口 ${port} 建立失败（ssh 退出码 ${rc}，${FORWARD_ELAPSED_MS}ms），尝试下一个候选"
+      fi
+      rm -f "$errf"
+      TUNNEL_PID=""
     done
 
     if [ "$established" -eq 0 ]; then
