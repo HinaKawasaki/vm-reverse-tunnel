@@ -166,8 +166,11 @@ fi
 if command -v systemd-analyze >/dev/null 2>&1; then
   echo "[install-vm] unit 校验："
   # DESTDIR 预演模式下 ExecStart 指向的文件还没进 /usr/local/bin，忽略这一条
+  # 只保留与我们的 unit 相关的告警：systemd 会连带检查依赖单元，
+  # 宿主镜像里无关 unit 的弃用告警不应干扰安装输出。
   systemd-analyze verify "$UNIT_DIR/dsh-web.service" "$UNIT_DIR/dsh-tunnel.service" 2>&1 \
-    | grep -vE 'is not executable|Failed to locate executable' || true
+    | grep -vE 'is not executable|Failed to locate executable' \
+    | grep -E 'dsh-(web|tunnel)\.service' || true
 fi
 
 if [ -z "$DESTDIR" ]; then

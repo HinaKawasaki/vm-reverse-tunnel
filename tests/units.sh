@@ -92,9 +92,13 @@ fi
 
 sec "4. systemd-analyze verify"
 if command -v systemd-analyze >/dev/null 2>&1; then
-  # DESTDIR 里 ExecStart 还没进 /usr/local/bin，这条警告属预期
+  # DESTDIR 里 ExecStart 还没进 /usr/local/bin，这条警告属预期。
+  # 另外 systemd-analyze 会遍历依赖单元，把宿主镜像里无关 unit 的告警也打出来
+  # （CI 的 Azure 镜像上有 walinuxagent.service 的 CPUAccounting= 弃用告警），
+  # 所以只保留提到我们两个 unit 的行。
   out=$(systemd-analyze verify "$UNIT_DIR/dsh-web.service" "$UNIT_DIR/dsh-tunnel.service" 2>&1 \
-        | grep -vE 'is not executable|Failed to locate executable' || true)
+        | grep -vE 'is not executable|Failed to locate executable' \
+        | grep -E 'dsh-(web|tunnel)\.service' || true)
   if [ -z "$out" ]; then
     ok "systemd-analyze verify 无告警"
   else
