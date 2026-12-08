@@ -5,6 +5,27 @@
 
 ## [Unreleased]
 
+主题：**把"猜"换成"同步判定"** —— 隧道改为常驻主连接 + 动态转发。
+
+### Changed
+
+- **`tunnel.sh` 重建连模型**：不再为每个候选起一条新的 `ssh -R` 再 `sleep READY_GRACE`
+  猜结果，而是先建 `ssh -N -M -S` 主连接，之后用 `ssh -O forward` 加转发、
+  `ssh -O cancel` 撤转发：
+  - 端口被占：从"等 4 秒看它死没死"变成**同步返回**（实测 19ms），回退到 3000 的逻辑不变；
+  - 升级回首选：从"断开重连（~10s、有断流）"变成**先加后撤**（实测 8ms、不断流）；
+  - 探测（`host_port_state`）：复用主连接，450ms → 20ms；
+  - 带回退的启动到可用：**~8s → 385ms**。
+- `READY_GRACE` 废弃（仍可配置，但不再生效）；新增 `MASTER_WAIT_SEC`、`MUX_TIMEOUT_SEC`。
+- 配置路径可用 `DSH_TUNNEL_CONF` 覆盖（测试与预演用）。
+
+### Added
+
+- `docs/`：`architecture.md`（组件/状态机/不变量）、`port-strategy.md`（回退与升级规则）、
+  `startup-budget.md`（耗时拆解与复测方法）、`refactor-plan.md`（分步计划与回滚）。
+- `tests/connect.sh`：**不需要 sshd、不需要 root** 的建连判定测试，用假 ssh 模拟
+  mux 语义，覆盖 7 个场景 / 17 项断言。
+
 ## [0.3.1] - 2026-10-25
 
 在实际部署（`sudo bash deploy.sh`）后的核查中发现的回归，均为小修。

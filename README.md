@@ -46,8 +46,11 @@ libvirt 默认的 NAT 网络里，虚拟机在宿主机身后，宿主机**不�
 
 - **断线自愈**：`ServerAliveInterval=5 / ServerAliveCountMax=3` 检测 + 外层重连循环 + `systemd Restart=always` 三层兜底。
 - **开机自启**：两条 systemd unit，`WantedBy=multi-user.target`。实测从开机到隧道可用 **约 15 秒**（含"网络还没起来"的自愈）。
-- **端口竞争自动让位 + 自动升级**：宿主机上按 `HOST_PORT_CANDIDATES`（默认 `3080 3000`）依次尝试；
-  若首选端口被别的程序占用（比如 VS Code 的远程端口转发），自动落到回退端口；等首选端口空出后**自动重连升级回去**。
+- **端口竞争自动让位 + 不断线升级**：宿主机上按 `HOST_PORT_CANDIDATES`（默认 `3080 3000`）依次尝试；
+  若首选端口被别的程序占用（比如 VS Code 的远程端口转发），自动落到回退端口；等首选端口空出后
+  **先加新转发、再撤旧转发**升级回去 —— 不断线，实测切换 <20ms。
+- **判定是同步的**：整条隧道复用一条常驻 SSH 主连接（`ssh -M`），端口被占时 `ssh -O forward`
+  立刻返回失败（实测 ~19ms），不再靠"连上后等几秒看它死没死"；所有探测也复用这条连接（450ms → 20ms）。
 - **不需要宿主机做端口转发、不需要知道虚拟机 IP**：虚拟机 IP 变了也无所谓，因为是虚拟机连出来。
 - **默认只绑宿主机回环**，不碰宿主机 sshd 配置；要局域网访问时再显式开启（见下）。
 - **后端失联自动断开重连**：隧道存活期间每 `HEALTH_CHECK_SEC`（默认 3s）回探一次本地服务；
@@ -149,7 +152,8 @@ units/dsh-tunnel.service.in   # 隧道守护（模板）
 | `HEALTH_URL` | 空 | 设了就用 HTTP 探活替代 TCP 连通性判断（能识别"端口开着但服务 500"） |
 | `HEALTH_CHECK_SEC` | `3` | 隧道存活期回探本地服务的间隔 |
 | `LOCK_FILE` | 自动 | 单实例锁文件；非 root 时自动退到 `$TMPDIR` |
-| `CONNECT_SETTLE_MS` | `400` | ssh 存活多少毫秒即判定"已建立"；端口被占会在此之前被回绝并换候选 |
+| `MASTER_WAIT_SEC` | `8` | 等 SSH 主连接就绪（`ssh -O check`）的上限 |
+| `MUX_TIMEOUT_SEC` | `10` | 单次 `-O` 操作的上限，防止 mux 卡死 |
 | `RETRY_SEC` / `UPGRADE_CHECK_SEC` … | `3` / `60` | 时序参数，一般不用动 |
 
 改完执行 `sudo systemctl restart dsh-tunnel.service`。

@@ -25,16 +25,22 @@ guest（本机）
 ## 状态机（tunnel.sh）
 
 ```
-WAIT_SVC ──(本地端口可连)──▶ TRY(候选端口 i)
-   ▲                              │
-   │                    建立成功 ──┼──▶ ESTABLISHED ──(本地服务失联/ssh 退出/升级信号)──▶ RECONNECT
-   │                              │                                    │
-   └──(服务失联)◀─────────────────┘                                    │
-                              候选失败 ──▶ TRY(i+1) ──(全部失败)──▶ RECONNECT
+WAIT_SVC ──(本地端口可连)──▶ START_MASTER ──(ssh -O check 成功)──▶ TRY(候选端口 i)
+   ▲                              │                                   │
+   │                        主连接失败                        加转发成功 │
+   │                              │                                   ▼
+   │                              │                            ESTABLISHED
+   │                              │                         (健康检查/升级/断开)
+   │                              ▼                                   │
+   └──────────────────────── RECONNECT ◀──────────────────────────────┘
+                                 (RETRY_SEC)
+                      TRY 里候选失败 → TRY(i+1) → 全失败 → RECONNECT
 ```
 
-- `ESTABLISHED` 期间：每 `HEALTH_CHECK_SEC` 探一次本地服务（不是探宿主机端口）。
-- `ESTABLISHED` 且落在非首选端口：`start_watchdog` 每 `UPGRADE_CHECK_SEC` 查首选是否 `FREE`。
+- `START_MASTER`：建 `ssh -N -M -S <sock>`，以 `-O check` 成功为就绪（不猜时间）。
+- `TRY`：`ssh -O forward` 同步返回；非 0 即该端口不可用，换下一个候选。
+- `ESTABLISHED` 期间：每 `HEALTH_CHECK_SEC` 探一次本地服务（不探宿主机端口）；
+  落在非首选端口时每 `UPGRADE_CHECK_SEC` 查首选是否 `FREE`，是则**先加后撤**地升级。
 - `RECONNECT`：`RETRY_SEC` 后回到 `WAIT_SVC`。
 
 ## 必须保持的不变量
@@ -56,8 +62,8 @@ WAIT_SVC ──(本地端口可连)──▶ TRY(候选端口 i)
 |---|---|---|
 | 入口分散 | 9 个脚本，各自解析参数、各自检查依赖 | `vmrt <verb>` 单一入口 + `lib/` 共用 |
 | 配置三层 | 脚本默认值 → `/etc/default` → `local.env` → `deploy.sh` 维护托管块 | 安装时渲染一次，运行时只读一个文件 |
-| 判定靠等 | `READY_GRACE=4` 猜"连上没秒退" | 读 ssh stderr 的确定性信号 |
-| 探测靠新连接 | 每次探测 fork 一个 ssh（450 ms） | ControlMaster 复用（20 ms） |
+| 判定靠等 | ~~`READY_GRACE=4` 猜"连上没秒退"~~ | **已解决**：主连接 + `-O forward` 同步判定 |
+| 探测靠新连接 | ~~每次探测 fork 一个 ssh（450 ms）~~ | **已解决**：探测复用主连接（20 ms） |
 | 状态不可查 | CLI 要实时 SSH 才知道端口落哪 | daemon 写 `/run/vmrt/state`，CLI 直接读 |
 | 迁移脚本常驻 | `switch-now.sh` 263 行一次性逻辑留在仓库 | 收进 `vmrt switch`，复用 `doctor` 预检 |
 

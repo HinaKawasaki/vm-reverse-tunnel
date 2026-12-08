@@ -21,22 +21,21 @@
 ## 规则
 
 1. **候选顺序固定**：按 `HOST_PORT_CANDIDATES` 从左到右尝试，第一个是首选。
-2. **尝试即建立**：`ssh -N -R HOST_ADDR:port:LOCAL_ADDR:LOCAL_PORT`，配合
-   `ExitOnForwardFailure=yes`。
-3. **"被占用"是确定性信号，不是猜的**：端口被占时 sshd 回绝 `tcpip-forward`
-   全局请求，ssh 在 stderr 打印
-   `Warning: remote port forwarding failed for listen port <N>` 并立刻非 0 退出
-   （本机实测约 120ms）。旧实现"连上后睡 `READY_GRACE=4` 秒看它死没死"正是
-   为了绕开"拿不到这个信号"，代价是每次尝试白等 4 秒。
-4. **判定优先级**（`wait_forward_up`）：
-   - stderr 出现 `remote port forwarding failed` → **失败**（无需等进程退出）；
-   - 进程已退出 → **失败**（按 stderr 有无上述字样区分"被占"与"连不上"）；
-   - 进程存活超过 `CONNECT_SETTLE_MS`（默认 400ms）→ **建立**。
-5. **建立后仍可能被回绝**（慢链路上第 4 条会抢跑）：隧道断开时若 stderr 里有回绝字样，
-   按**候选失败**处理并继续下一个候选，**不能**回到最外层重连 ——
-   否则会永远卡在首选端口上，回退策略失效。
-6. **升级**（`start_watchdog`）：隧道落在非首选端口时，每 `UPGRADE_CHECK_SEC` 检查首选：
-   - `FREE` → 主动断开重连，升级回首选；
+2. **常驻主连接 + 动态转发**：先建一条 `ssh -N -M -S <sock>` 主连接（认证约 120ms），
+   之后用 `ssh -O forward -R …` 加转发、`ssh -O cancel -R …` 撤转发。转发是这条
+   连接上的全局请求，**结果是同步的**。
+3. **"被占用"是返回值，不是猜的**：端口被占时 sshd 回绝 `tcpip-forward`，
+   `ssh -O forward` 立刻以非 0 退出（本机实测 19ms，stderr 里带
+   `remote port forwarding failed for listen port <N>`）。
+   旧实现"连上后睡 `READY_GRACE=4` 秒看它死没死"已删除，`READY_GRACE` 仅保留为
+   兼容配置项、不再生效。
+4. **主连接失败与端口被占分开报**：认证失败/网络不通/sshd 拒绝 → 记
+   `SSH 主连接失败` 并 `RETRY_SEC` 后重建；端口被占 → 记 `落地端口 N 不可用`
+   并换下一个候选。两者不会互相混淆。
+5. **升级不断线**：首选空出时先 `-O forward` 加新端口，成功后 `-O cancel` 撤旧端口
+   （实测 8ms 完成切换）；新端口加不上就留在原端口，不会出现"两边都没了"。
+6. **升级仍以三态为前提**：每 `UPGRADE_CHECK_SEC` 用 `host_port_state` 探测首选：
+   - `FREE` → 升级（先加后撤）；
    - `BUSY` → 继续等；
    - `UNKNOWN` → **不动**（宁可晚升级，绝不误拆）。
 7. **端口归属**（`verify.sh`）：只判断"端口在监听"不够 —— VS Code 的转发也监听。
@@ -69,12 +68,16 @@ sudo systemctl restart dsh-tunnel.service
 journalctl -u dsh-tunnel.service -n 20 --no-pager
 ```
 
-再释放 3080，期望 `UPGRADE_CHECK_SEC` 内自动升级回去：
+再释放 3080，期望 `UPGRADE_CHECK_SEC` 内自动升级回去（不断线）：
 
 ```bash
-pkill -f 'ssh .*-R 127.0.0.1:3080'
-# 等一个检查周期，日志应出现「首选端口 3080 已空出，主动重连以升级回 3080」
+# 只关掉占位进程；不要用 pkill -f 'ssh …-R 3080'——命令行里带同样字符串的
+# 进程（包括执行 pkill 的 shell）会一起被杀
+kill <占位 ssh 的 pid>
+# 一个检查周期内应出现「首选端口 3080 已空出，升级（不断线）」
 ```
+
+升级后**旧端口立刻释放、新端口立即可用**，中间没有断流窗口。
 
 ## 修改这段逻辑时
 
