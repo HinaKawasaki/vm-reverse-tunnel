@@ -104,6 +104,7 @@ start_tunnel() {  # start_tunnel <候选端口串> [UPGRADE_CHECK_SEC] [FAKE_MAS
       LOCAL_ADDR=127.0.0.1 LOCAL_PORT="$SVC_PORT" HOST_ADDR=127.0.0.1 \
       HOST_PORT_CANDIDATES="$1" UPGRADE_CHECK_SEC="${2:-999}" \
       RETRY_SEC=1 DSH_POLL_SEC=1 HEALTH_CHECK_SEC=1 MASTER_WAIT_SEC=3 LOCK_FILE="$W/lock" \
+      STATE_DIR="$W/state" \
       setsid bash "$TUNNEL" >>"$LOG" 2>&1 &
   TUN_PID=$!
   sleep 0.15
@@ -134,6 +135,11 @@ else
   bad "5s 内没建立"; show_log
 fi
 grep -q "SSH 主连接就绪" "$LOG" && ok "日志区分了「主连接就绪」与「转发建立」" || bad "缺少主连接日志"
+if [ -r "$W/state/state" ] && grep -qx 'STATE_PORT=19001' "$W/state/state"; then
+  ok "状态缓存已写入（STATE_PORT=19001）"
+else
+  bad "没有写状态缓存"; sed -n '1,5p' "$W/state/state" 2>/dev/null
+fi
 stop_tunnel
 
 # ── C2：首选端口被占 → 同步失败并回退 ──────────────────────────────────────
@@ -171,6 +177,7 @@ rm -f "$s.hostports"; : > "$s.released"                    # 首选空出（假 
 if wait_log "首选端口 19001 已空出，升级" 6; then ok "探测到 FREE 后升级"; else bad "没有升级"; show_log; fi
 sleep 0.5
 if [ -f "$s.ports" ] && grep -qx 19002 "$s.ports"; then bad "旧端口 19002 的转发没撤"; else ok "旧端口转发已撤（只留首选）"; fi
+if grep -qx 'STATE_PORT=19001' "$W/state/state" 2>/dev/null; then ok "升级后状态缓存同步更新"; else bad "升级后状态没更新"; fi
 stop_tunnel
 
 # ── C6：主连接中途退出 → 判定断开并重连 ────────────────────────────────────
@@ -194,6 +201,7 @@ kill -TERM -"$TUN_PID" 2>/dev/null
 if wait_log "收到停止信号" 5; then ok "打印了收尸日志"; else bad "没有收尸日志"; show_log; fi
 for _ in $(seq 1 30); do kill -0 "$TUN_PID" 2>/dev/null || break; sleep 0.1; done
 kill -0 "$TUN_PID" 2>/dev/null && bad "进程没有退出" || ok "进程已退出"
+[ -f "$W/state/state" ] && bad "退出后状态缓存没清" || ok "退出后状态缓存已清"
 TUN_PID=""
 
 # ── 汇总 ────────────────────────────────────────────────────────────────────

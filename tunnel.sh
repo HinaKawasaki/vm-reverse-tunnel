@@ -58,6 +58,8 @@ DSH_POLL_SEC="${DSH_POLL_SEC:-2}"                           # 等本地服务就
 SERVICE_LABEL="${SERVICE_LABEL:-本地服务}"                    # 日志里怎么称呼被守护的服务
 HEALTH_URL="${HEALTH_URL:-}"                                # 可选：用 HTTP 探活替代 TCP 连通性
 LOCK_FILE="${LOCK_FILE:-}"                                  # 单实例锁文件；留空=自动挑一个可写路径
+STATE_DIR="${STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/vm-reverse-tunnel}"  # 状态缓存目录
+STATE_FILE="${STATE_FILE:-$STATE_DIR/state}"                # 给 vmrt-url / vmrt-verify 读，省掉一次 SSH
 READY_GRACE="${READY_GRACE:-}"                              # 已废弃（v0.4）：建连改为同步判定，本项不再生效
 
 # ── 工具 ────────────────────────────────────────────────────────────────────
@@ -94,6 +96,30 @@ svc_ready() {
 }
 
 preferred_port() { printf '%s\n' "${HOST_PORT_CANDIDATES%% *}"; }
+
+# ── 状态缓存（供 CLI 工具读取）──────────────────────────────────────────────
+# vmrt-url / vmrt-verify 每次自己建 SSH 连接要 450ms；这里把"隧道现在落在哪、
+# 用哪条 mux 套接字"落盘，CLI 直接读，并可用套接字复用连接。
+write_state() {
+  local tmp
+  mkdir -p "$STATE_DIR" 2>/dev/null || return 0
+  tmp="$STATE_FILE.tmp.$$"
+  {
+    printf '# 由 dsh-tunnel.sh 自动写入（%s），勿手改\n' "$(date '+%F %T')"
+    printf 'STATE_TIME=%s\n'     "$(date +%s)"
+    printf 'STATE_PID=%s\n'      "$$"
+    printf 'STATE_SOCK=%s\n'     "${CTL_SOCK:-}"
+    printf 'STATE_PORT=%s\n'     "${CURRENT_PORT:-}"
+    printf 'STATE_HOST=%s\n'     "$SSH_HOST"
+    printf 'STATE_SSH_PORT=%s\n' "$SSH_PORT"
+    printf 'STATE_SSH_USER=%s\n' "$SSH_USER"
+    printf 'STATE_LOCAL_PORT=%s\n' "$LOCAL_PORT"
+    printf 'STATE_LABEL=%s\n'    "$SERVICE_LABEL"
+  } >"$tmp" 2>/dev/null || { rm -f "$tmp"; return 0; }
+  chmod 600 "$tmp" 2>/dev/null
+  mv -f "$tmp" "$STATE_FILE" 2>/dev/null || rm -f "$tmp"
+}
+clear_state() { [ -n "${STATE_FILE:-}" ] && rm -f "$STATE_FILE" 2>/dev/null; return 0; }
 
 # ── SSH 主连接与转发（见 docs/port-strategy.md）──────────────────────────────
 master_alive() { [ -n "$MASTER_PID" ] && kill -0 "$MASTER_PID" 2>/dev/null; }
@@ -152,6 +178,7 @@ start_master() {
 }
 
 stop_master() {
+  clear_state
   if [ -n "$CTL_SOCK" ]; then
     mux_run exit >/dev/null 2>&1
   fi
@@ -257,6 +284,7 @@ main() {
     fi
 
     CURRENT_PORT=$port
+    write_state
     log "隧道已建立（宿主机 ${HOST_ADDR}:${port} -> 本地服务 ${LOCAL_ADDR}:${LOCAL_PORT}）"
 
     tick=0
@@ -280,6 +308,7 @@ main() {
             log "首选端口 ${pref} 已空出，升级（不断线）"
             forward_del "$CURRENT_PORT"
             CURRENT_PORT=$pref
+            write_state
           else
             log "首选端口 ${pref} 探测为空但加转发失败（${MUX_ERR}），留在 ${CURRENT_PORT}"
           fi

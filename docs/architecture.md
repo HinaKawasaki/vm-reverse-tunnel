@@ -55,6 +55,8 @@ WAIT_SVC ──(本地端口可连)──▶ START_MASTER ──(ssh -O check �
 6. **SIGTERM 要收尸**：退出后不能留下孤儿 ssh 占着宿主机端口。
 7. **端口被占的判定必须是确定性的**（读 sshd 的回绝，不靠"等几秒看它死没死"）。
 8. **配置只有一份来源**：仓库默认值 + `local.conf`，安装时渲染成 `/etc/default/dsh-tunnel`。
+9. **状态缓存只由 daemon 写**：`$XDG_STATE_HOME/vm-reverse-tunnel/state` 记录当前端口与
+   mux 套接字；CLI 只读不写（token 缓存除外，由 `url.sh` 自行维护）。
 
 ## 已知的结构问题（重构要解决的）
 
@@ -64,7 +66,7 @@ WAIT_SVC ──(本地端口可连)──▶ START_MASTER ──(ssh -O check �
 | 配置三层 | 脚本默认值 → `/etc/default` → `local.env` → `deploy.sh` 维护托管块 | 安装时渲染一次，运行时只读一个文件 |
 | 判定靠等 | ~~`READY_GRACE=4` 猜"连上没秒退"~~ | **已解决**：主连接 + `-O forward` 同步判定 |
 | 探测靠新连接 | ~~每次探测 fork 一个 ssh（450 ms）~~ | **已解决**：探测复用主连接（20 ms） |
-| 状态不可查 | CLI 要实时 SSH 才知道端口落哪 | daemon 写 `/run/vmrt/state`，CLI 直接读 |
+| 状态不可查 | ~~CLI 要实时 SSH 才知道端口落哪~~ | **已解决**：daemon 写状态缓存，`url.sh` 直接读（674ms → 46ms） |
 | 迁移脚本常驻 | `switch-now.sh` 263 行一次性逻辑留在仓库 | 收进 `vmrt switch`，复用 `doctor` 预检 |
 
 ## 目标结构（重构完成后）

@@ -21,6 +21,12 @@
 
 ### Added
 
+- **状态缓存**：`tunnel.sh` 把"当前落地端口 / mux 套接字 / pid"原子写入
+  `$XDG_STATE_HOME/vm-reverse-tunnel/state`，退出时清除。
+  - `url.sh` 命中状态直接给端口（不再建 SSH），并把验证过的 token 缓存下来：
+    实测 **674 ms → 46 ms**（首次仍要扫一次 journal，111 ms）；
+  - `verify.sh` 复用 mux 套接字做宿主机探测：实测 **798 ms → 401 ms**；
+  - `tests/url.sh`：不需要 dsh/sshd 的快路径/慢路径测试（9 项断言）。
 - `docs/`：`architecture.md`（组件/状态机/不变量）、`port-strategy.md`（回退与升级规则）、
   `startup-budget.md`（耗时拆解与复测方法）、`refactor-plan.md`（分步计划与回滚）。
 - `tests/connect.sh`：**不需要 sshd、不需要 root** 的建连判定测试，用假 ssh 模拟

@@ -11,7 +11,7 @@
 set -uo pipefail
 
 # 读取 install-vm.sh 生成的配置（存在即生效，不存在则用下面的默认值）
-CONF=/etc/default/dsh-tunnel
+CONF="${DSH_TUNNEL_CONF:-/etc/default/dsh-tunnel}"
 # shellcheck disable=SC1090
 [ -r "$CONF" ] && . "$CONF"
 
@@ -31,8 +31,21 @@ ok()  { printf '  \033[32m✓\033[0m %s\n' "$*"; pass=$((pass+1)); }
 bad() { printf '  \033[31m✗\033[0m %s\n' "$*"; fail=$((fail+1)); }
 inf() { printf '  \033[33m•\033[0m %s\n' "$*"; }
 
-SSH_BASE=(-T -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new
-          -o ConnectTimeout=10 -i "$SSH_KEY" -p "$SSH_PORT" "$SSH_USER@$SSH_HOST")
+SSH_OPTS_V=(-T -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new
+            -o ConnectTimeout=10 -i "$SSH_KEY" -p "$SSH_PORT")
+SSH_DEST="$SSH_USER@$SSH_HOST"
+
+# 复用 dsh-tunnel 的常驻主连接：探测 450ms → ~20ms。
+# 只在"状态文件指向的套接字确实活着"时才加 -S，避免死套接字带来的额外失败路径。
+STATE_FILE="${STATE_FILE:-${XDG_STATE_HOME:-$HOME/.local/state}/vm-reverse-tunnel/state}"
+if [ -r "$STATE_FILE" ]; then
+  # shellcheck disable=SC1090
+  . "$STATE_FILE" 2>/dev/null || true
+  if [ -n "${STATE_SOCK:-}" ] && [ -S "$STATE_SOCK" ] \
+     && ssh -O check -S "$STATE_SOCK" "$SSH_DEST" >/dev/null 2>&1; then
+    SSH_OPTS_V+=(-S "$STATE_SOCK")
+  fi
+fi
 
 hcode() { curl -s -o /dev/null -w '%{http_code}' --max-time 5 "$1" 2>/dev/null || echo 000; }
 
@@ -59,7 +72,7 @@ for u in dsh-web.service dsh-tunnel.service; do
 done
 
 echo "== 3. 宿主机侧隧道（按 uid 归属识别，排除 VS Code 转发）=="
-probe=$(ssh "${SSH_BASE[@]}" bash -s -- "$PORTS" <<'RSCRIPT' 2>/dev/null
+probe=$(ssh "${SSH_OPTS_V[@]}" "$SSH_DEST" bash -s -- "$PORTS" <<'RSCRIPT' 2>/dev/null
 uid=$(id -u)
 # 宿主机没装 iproute2 时 ss 不存在：如实报 NOSS（旧版会误报成"无人监听"）
 if ! command -v ss >/dev/null 2>&1; then

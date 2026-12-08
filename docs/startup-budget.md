@@ -88,8 +88,8 @@
 | 手段 | 收益 | 需要换语言吗 |
 |---|---|---|
 | 建连改成同步判定（主连接 + `-O forward`） | 每次尝试 4 s → ~20 ms；带回退的开机 −8 s | 否 |
-| 状态缓存（daemon 把"当前落地端口/token"写 `/run/…`，CLI 直接读） | `vmrt url` 743 ms → <10 ms | 否 |
-| 连接复用（ControlMaster） | 每次探测 450 ms → 20 ms | 否 |
+| 状态缓存（daemon 把"当前落地端口/mux 套接字"写状态文件，CLI 直接读） | `vmrt url` 674 ms → **46 ms**（实测） | 否 |
+| 连接复用（ControlMaster） | 每次探测 450 ms → 20 ms；`verify.sh` 798 → 401 ms（实测） | 否 |
 | 缩短 `RETRY_SEC` / `UPGRADE_CHECK_SEC` | 重连/升级快 2–4 倍 | 否 |
 | 换 Go（内嵌 SSH） | 启动 −15 ms；探测若不 exec 可省 336 ms | 是 |
 

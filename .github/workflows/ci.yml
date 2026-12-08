@@ -46,6 +46,12 @@ jobs:
       - name: deploy.sh 托管块（幂等 / 保留块外内容 / 自撞检测）
         run: bash tests/deploy.sh
 
+      - name: 建连判定（假 ssh 模拟 mux，不需要 sshd）
+        run: bash tests/connect.sh ./tunnel.sh
+
+      - name: url.sh 快路径 / 慢路径
+        run: bash tests/url.sh ./url.sh
+
   e2e:
     name: 端到端（真实 sshd / 无需 libvirt）
     runs-on: ubuntu-latest

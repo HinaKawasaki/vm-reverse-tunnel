@@ -30,7 +30,10 @@ done
 
 SELF="$(readlink -f "${BASH_SOURCE[0]}")"
 UNIT="${UNIT:-dsh-web.service}"
-STATE="${WEB_URL_STATE:-${XDG_STATE_HOME:-$HOME/.local/state}/vm-reverse-tunnel/web-url.txt}"
+STATE_DIR="${STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/vm-reverse-tunnel}"
+STATE="${WEB_URL_STATE:-$STATE_DIR/web-url.txt}"
+STATE_FILE="${STATE_FILE:-$STATE_DIR/state}"     # dsh-tunnel.sh 写的运行时状态
+TOKEN_CACHE="${TOKEN_CACHE:-$STATE_DIR/token}"   # 上次验证通过的 token
 CANDIDATES="${HOST_PORT_CANDIDATES:-3080 3000}"
 LOCAL_PORT="${LOCAL_PORT:-3080}"   # 虚拟机上 dsh web 的端口（用于当场验证 token）
 
@@ -79,15 +82,36 @@ token_candidates() {
 }
 
 TOKEN=""
-while read -r t; do
-  [ -n "$t" ] || continue
-  code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 3 \
-         "http://127.0.0.1:${LOCAL_PORT:-3080}/?token=$t" 2>/dev/null || true)
-  if [ "$code" != "401" ] && [ "$code" != "000" ]; then
-    TOKEN="$t"          # 有效（303=种下 cookie / 200=已认证）
-    break
+# 快路径：上次验证通过的 token。dsh 重启才会失效，所以用一次本地请求确认即可。
+if [ -s "$TOKEN_CACHE" ]; then
+  _cached=$(cat "$TOKEN_CACHE" 2>/dev/null || true)
+  if [ -n "${_cached:-}" ]; then
+    _code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 2 \
+            "http://127.0.0.1:${LOCAL_PORT}/?token=$_cached" 2>/dev/null || true)
+    case "${_code:-000}" in
+      000|401) : ;;                      # 过期/失效，走 journal 扫描
+      *)       TOKEN="$_cached" ;;
+    esac
   fi
-done < <(token_candidates | tac | head -10)
+fi
+
+if [ -z "$TOKEN" ]; then
+  # 慢路径：扫 journal + 逐个验 token（journalctl 本身 ~75ms，只在缓存失效时走）
+  while read -r t; do
+    [ -n "$t" ] || continue
+    code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 3 \
+           "http://127.0.0.1:${LOCAL_PORT:-3080}/?token=$t" 2>/dev/null || true)
+    if [ "$code" != "401" ] && [ "$code" != "000" ]; then
+      TOKEN="$t"        # 有效（303=种下 cookie / 200=已认证）
+      break
+    fi
+  done < <(token_candidates | tac | head -10)
+fi
+
+if [ -n "${TOKEN:-}" ]; then
+  mkdir -p "$STATE_DIR" 2>/dev/null && printf '%s\n' "$TOKEN" > "$TOKEN_CACHE" 2>/dev/null \
+    && chmod 600 "$TOKEN_CACHE" 2>/dev/null
+fi
 
 if [ -z "${TOKEN:-}" ]; then
   cat >&2 <<EOF
@@ -104,6 +128,23 @@ fi
 # 只看"端口在监听"不够：VS Code 的转发也会监听，且指向同一个 dsh。
 # 用 ss -tlnHe 的 uid 字段区分（只有 uid == 我们 SSH 账号的那条才是我们的隧道）。
 # shellcheck disable=SC2086  # 有意按空格拆分端口列表
+our_port=""
+# 快路径：dsh-tunnel.sh 已经把"隧道当前落在哪"写进状态文件（进程活着即采信）
+if [ -r "$STATE_FILE" ]; then
+  _st_port=""; _st_pid=""
+  while IFS='=' read -r _k _v; do
+    case "$_k" in
+      STATE_PORT) _st_port="$_v" ;;
+      STATE_PID)  _st_pid="$_v" ;;
+    esac
+  done < "$STATE_FILE"
+  case "${_st_pid:-}" in
+    ''|*[!0-9]*) ;;
+    *) kill -0 "$_st_pid" 2>/dev/null && our_port="$_st_port" ;;
+  esac
+fi
+
+if [ -z "$our_port" ]; then
 our_port=$(ssh -T -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new \
                -o ConnectTimeout=6 -i "$SSH_KEY" -p "$SSH_PORT" "$SSH_USER@$SSH_HOST" \
                bash -s -- $CANDIDATES <<'RS' 2>/dev/null
@@ -113,6 +154,7 @@ for p in $*; do
 done
 RS
 )
+fi
 
 # ── 3) 输出 ─────────────────────────────────────────────────────────────────
 mk_url() { printf 'http://127.0.0.1:%s/?token=%s\n' "$1" "$TOKEN"; }
