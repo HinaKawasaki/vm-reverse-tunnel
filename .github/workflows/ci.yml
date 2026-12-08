@@ -42,18 +42,39 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: DESTDIR 预演 + systemd-analyze verify
-        run: bash tests/units.sh
+        run: |
+          set -o pipefail
+          bash tests/units.sh 2>&1 | tee /tmp/vrt-units.log
       - name: deploy.sh 托管块（幂等 / 保留块外内容 / 自撞检测）
-        run: bash tests/deploy.sh
+        run: |
+          set -o pipefail
+          bash tests/deploy.sh 2>&1 | tee /tmp/vrt-deploy.log
 
       - name: 建连判定（假 ssh 模拟 mux，不需要 sshd）
-        run: bash tests/connect.sh ./tunnel.sh
+        run: |
+          set -o pipefail
+          bash tests/connect.sh ./tunnel.sh 2>&1 | tee /tmp/vrt-connect.log
 
       - name: url.sh 快路径 / 慢路径
-        run: bash tests/url.sh ./url.sh
+        run: |
+          set -o pipefail
+          bash tests/url.sh ./url.sh 2>&1 | tee /tmp/vrt-url.log
 
       - name: vmrt 入口（status / doctor / 分派）
-        run: bash tests/cli.sh ./bin/vmrt
+        run: |
+          set -o pipefail
+          bash tests/cli.sh ./bin/vmrt 2>&1 | tee /tmp/vrt-cli.log
+
+      # 失败时把最后几行转成 annotation：日志本身要 admin 才能看，
+      # 而 annotations 是公开可读的，排障不用再猜。
+      - name: 失败现场（转成 annotation）
+        if: failure()
+        run: |
+          for f in /tmp/vrt-*.log; do
+            [ -f "$f" ] || continue
+            echo "== $f =="
+            tail -n 8 "$f" | sed 's/^/::error::/'
+          done
 
   e2e:
     name: 端到端（真实 sshd / 无需 libvirt）
